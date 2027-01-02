@@ -652,7 +652,7 @@ fn host_line(reads: &hosted::PassReads, scripts: &Path, lane: &Lane) -> Option<C
     reads.capabilities(scripts, host).ok()
 }
 
-/// Whether `lane`'s standing mark is the one for `unread` on the key its
+/// Whether `lane`'s standing mark already covers `unread` on the key its
 /// record names: a provider-held lane's host, item and attempt, else its
 /// recorded window.
 fn marked(record: &WakeRecord, lane: &Lane, unread: &str) -> bool {
@@ -661,7 +661,7 @@ fn marked(record: &WakeRecord, lane: &Lane, unread: &str) -> bool {
     };
     match &mark.target {
         WakeTarget::Provider { provider } => {
-            mark.unread == unread && *provider == provider_wake(lane)
+            !pane_blocked(mark) && mark.unread == unread && *provider == provider_wake(lane)
         }
         WakeTarget::Tmux { .. } | WakeTarget::Herdr { .. } => {
             lane.launch.as_ref().is_some_and(|launch| {
@@ -672,6 +672,14 @@ fn marked(record: &WakeRecord, lane: &Lane, unread: &str) -> bool {
             })
         }
     }
+}
+
+/// A provider pane was not ready to take a prompt. Keep the notice and re-read the pane.
+fn pane_blocked(mark: &WakeMark) -> bool {
+    matches!(mark.target, WakeTarget::Provider { .. })
+        && matches!(&mark.outcome, Some(WakeOutcome::Limit { harness, cause })
+            if harness == "pi" && matches!(cause.as_str(),
+                "capture-unread" | "pane-working" | "composer-undrawn" | "pane-not-idle"))
 }
 
 fn hosted_open(mark: &WakeMark) -> bool {
@@ -877,7 +885,7 @@ fn overseer_target(
 enum Read {
     /// Positively idle, with the bound file's user-turn count.
     Idle { turns: u64 },
-    /// Idle, and no confirmable route: nothing to type into.
+    /// An obstacle worth reporting before typing.
     Limit { harness: String, cause: String },
     /// Not idle, or the pane gone or unreadable.
     Refused,
@@ -1701,10 +1709,8 @@ impl Wake {
         store_record(&self.record, record)
     }
 
-    /// One target with the unread state `unread`: a standing mark for it
-    /// is re-read and never typed for again, and the overseer's owed alert
-    /// goes out on it; a new state is read idle, marked, typed and
-    /// confirmed.
+    /// Retry a pane that could not take a prompt. A standing send is only
+    /// re-read for its receipt and any owed overseer alert.
     fn serve(
         &self,
         target: &Target,
@@ -1715,6 +1721,7 @@ impl Wake {
     ) -> Result<()> {
         if let Some(mark) = record.get(&target.name)
             && target.stands_for(mark, unread)
+            && !pane_blocked(mark)
         {
             self.repeat(target, mark.clone(), None, record, produced)
         } else {
@@ -2182,18 +2189,6 @@ impl Wake {
             Some(_) => vec![event],
             None => vec![Event::IdleUnread { lane: name.clone() }, event],
         };
-        let limit = |mark: &mut WakeMark, harness: String, cause: String| {
-            mark.outcome = Some(WakeOutcome::Limit {
-                harness: harness.clone(),
-                cause: cause.clone(),
-            });
-            lines(Event::WakeLimit {
-                target: name.clone(),
-                harness,
-                cause,
-                resume: said.clone(),
-            })
-        };
         let room = resume.is_some_and(|r| r.wall);
         let provider_stop = resume.filter(|_| target.rows_root == RowsRoot::Confirmed);
         let report_refusal = |produced: &mut Produced, resume: &Resume, cause: &str| {
@@ -2245,24 +2240,36 @@ impl Wake {
                 }
             }
             Route::Send { lane, caps, .. } => {
-                match (
-                    super::lanes::judge_with_capabilities(
-                        &self.settings,
-                        &self.fleet,
-                        lane,
-                        target
-                            .socket
-                            .as_ref()
-                            .and_then(|socket| socket.as_deref().ok()),
-                        None,
-                        |_| Ok(*caps),
-                    ),
-                    provider_stop,
-                ) {
-                    (LaneState::Idle { .. }, _) => Read::Idle { turns: 0 },
+                let overdue_mail = target.harness == Harness::Pi
+                    && resume.is_none()
+                    && super::mail::has_overdue_directive(
+                        tick.baseline,
+                        &name,
+                        self.settings.watch.get()?.mail_interval,
+                    );
+                let mut wake_limit = None;
+                let state = super::lanes::judge_with_capabilities(
+                    &self.settings,
+                    &self.fleet,
+                    lane,
+                    target
+                        .socket
+                        .as_ref()
+                        .and_then(|socket| socket.as_deref().ok()),
+                    None,
+                    overdue_mail.then_some(&mut wake_limit),
+                    |_| Ok(*caps),
+                );
+                match (state, provider_stop, wake_limit) {
+                    (_, _, Some(cause)) => Read::Limit {
+                        harness: target.harness.name().to_owned(),
+                        cause,
+                    },
+                    (LaneState::Idle { .. }, _, None) => Read::Idle { turns: 0 },
                     (
                         LaneState::Unreadable { cause } | LaneState::Unjudged { cause },
                         Some(resume),
+                        None,
                     ) => {
                         report_refusal(produced, resume, &cause);
                         return Ok(());
@@ -2277,6 +2284,7 @@ impl Wake {
                         | LaneState::Working
                         | LaneState::Unjudged { .. },
                         _,
+                        None,
                     ) => Read::Refused,
                 }
             }
@@ -2293,7 +2301,25 @@ impl Wake {
                     report_refusal(produced, resume, &cause);
                     return Ok(());
                 }
-                limit(&mut mark, harness, cause)
+                mark.outcome = Some(WakeOutcome::Limit {
+                    harness: harness.clone(),
+                    cause: cause.clone(),
+                });
+                let event = Event::WakeLimit {
+                    target: name.clone(),
+                    harness,
+                    cause,
+                    resume: said.clone(),
+                };
+                match (pane_blocked(&mark), standing.as_ref()) {
+                    (true, Some(prior))
+                        if target.stands_for(prior, unread) && pane_blocked(prior) =>
+                    {
+                        return Ok(());
+                    }
+                    (true, _) => vec![event],
+                    (false, _) => lines(event),
+                }
             }
             Read::Idle { turns } => {
                 mark.turns_before = if matches!(target.route, Route::Pane) {
@@ -2370,9 +2396,8 @@ impl Wake {
 
     /// A read or paste refused before anything was typed, for an API error's
     /// resume: the lanes duty left that end's line to the resume, so the
-    /// line is told here instead, once, and the target's mark keeps the
-    /// resume under [`RESUME_REFUSED`], so it is never typed afterwards and
-    /// no delivery an earlier mark recorded reads as this resume's. Where
+    /// line is told here instead, once. The mark keeps the refused resume
+    /// and any pending pane limit that still needs a fresh read. Where
     /// none stood, the mark stands for no unread state, so a mail wake for
     /// the target is still new. Answers whether it told; a wall's resume
     /// waits for the next pass.
@@ -2388,18 +2413,18 @@ impl Wake {
         let Some(resume) = resume.filter(|r| !r.wall && r.cause != RESTACK_CAUSE) else {
             return Ok(false);
         };
-        let kept = WakeMark {
-            resume: Some(resume.row.clone()),
-            outcome: Some(WakeOutcome::Limit {
+        let mut kept = standing.cloned().unwrap_or_else(|| WakeMark {
+            unread: String::new(),
+            turns_before: 0,
+            ..mark.clone()
+        });
+        kept.resume = Some(resume.row.clone());
+        if kept.target != target.key || !pane_blocked(&kept) {
+            kept.outcome = Some(WakeOutcome::Limit {
                 harness: target.harness.name().to_owned(),
                 cause: RESUME_REFUSED.to_owned(),
-            }),
-            ..standing.cloned().unwrap_or_else(|| WakeMark {
-                unread: String::new(),
-                turns_before: 0,
-                ..mark.clone()
-            })
-        };
+            });
+        }
         let _ = retain_receipt(record, target, standing);
         self.write(record, &target.name, Some(kept))?;
         produced.events.push(Event::IdleAfterReturn {
