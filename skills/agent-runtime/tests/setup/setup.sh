@@ -569,11 +569,24 @@ prune_before_cargo() {
 }
 
 # A package as its folder holds it, uncommitted changes included, without the
-# runtime's build output, which can be gigabytes.
+# runtime's build output, which can be gigabytes. A tar may stop reading at the
+# archive's end marker while the writer still sends padding, so cat takes the rest.
 copy_package() {
   mkdir -p "$2"
-  tar -C "$1" --exclude ./runtime/target -cf - . | tar -C "$2" -xf -
+  tar -C "$1" --exclude ./runtime/target -cf - . | { tar -C "$2" -xf - && cat >/dev/null; }
 }
+
+# Each copy runs against a reader that stops after one block and succeeds, so
+# only the writer can fail it.
+copy_package_early_reader() (
+  tar() {
+    case " $* " in
+      *' -xf '*) dd bs=512 count=1 of=/dev/null 2>/dev/null ;;
+      *) command tar "$@" ;;
+    esac
+  }
+  copy_package "$1" "$TMP_ROOT/early-reader"
+)
 
 hosted_prune() {
   local source="$TMP_ROOT/hosted-source" clone="$TMP_ROOT/hosted clone" lane="$TMP_ROOT/hosted-worktree"
@@ -584,6 +597,17 @@ hosted_prune() {
   local orch_setup="$clone/.agents/skills/orch/scripts/setup"
   local -a protected_bins=() protected_builds=()
   old_key="$(printf '%064d' 1)"
+
+  if copy_package_early_reader "$ROOT/skills/orch"; then
+    pass 'package copy: a reader that stops early does not fail the writer'
+  else
+    fail 'package copy: a reader that stops early does not fail the writer'
+  fi
+  if copy_package_early_reader "$TMP_ROOT/absent" 2>"$TMP_ROOT/err"; then
+    fail 'package copy: a missing source folder fails the copy'
+  else
+    pass 'package copy: a missing source folder fails the copy'
+  fi
 
   mkdir -p "$cache/bin"
   copy_package "${AGENT_RUNTIME_UNDER_TEST:-$SRC}" "$source/.agents/skills/agent-runtime"
