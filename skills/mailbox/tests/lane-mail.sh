@@ -91,6 +91,18 @@ text() { # NAME CONTENT
 
 echo "=== lane-mail ==="
 
+wait_refuses_notice() {
+  local id
+  new_lane wait_notice
+  lm notice --item KEN-1 --file "$(text n 'Rebased onto main.')"
+  assert_eq "$RC" 0 "notice sends successfully"
+  id="$(jq -er '.id' < "$LANE/tmp/lane-mail/KEN-1/to-overseer.jsonl")"
+  clock_lm wait --item KEN-1 --id "$id" --timeout 1 --interval 1
+  assert_eq "$RC=$ERR=$OUT=$SLEPT" "2=lane-mail: wait-not-ask=$id==0" \
+    "wait refuses a notice before sleeping"
+}
+wait_refuses_notice
+
 hosted_send_refused() {
   new_lane hosted_send
   local state="$LANE/tmp/workflow-state-oversee.json" box="$LANE/tmp/lane-mail/KEN-1/to-lane.jsonl"
@@ -161,7 +173,9 @@ root_reads() {
     lm "$verb" --item KEN-1 --root "$TMP_ROOT/read-directory" ${args[@]+"${args[@]}"}
     assert_eq "$RC=$ERR" '0=' "$verb: reads keep their existing directory root contract"
   done
-  clock_lm wait --item KEN-1 --root "$TMP_ROOT/read-directory" --id missing --timeout 1 --interval 1
+  printf '{"id":"read-ask","kind":"ask","from":"KEN-1","text":"Wait outside Git?"}\n' \
+    > "$TMP_ROOT/read-directory/tmp/lane-mail/KEN-1/to-overseer.jsonl"
+  clock_lm wait --item KEN-1 --root "$TMP_ROOT/read-directory" --id read-ask --timeout 1 --interval 1
   assert_eq "$RC" 124 'wait: a read timeout keeps its existing directory root contract'
 }
 root_reads
@@ -969,6 +983,8 @@ assert_eq "$(jq -r 'select(.kind == "ask") | .id' <<<"$OUT")" "$PEER_ASK" "the a
 # judged by its cursor, so a read takes it off the list.
 assert_eq "$(jq -r 'select(.kind == "directive") | .text' <<<"$OUT")" "Owner note." \
   "pending lists a directive the mailbox's cursor has not passed"
+clock_lm wait --item overseer --id "$PEER_ASK" --timeout 1 --interval 1
+assert_eq "$RC=$ERR=$SLEPT" "124=lane-mail: timeout=$PEER_ASK=1" "wait polls for an unanswered peer ask"
 
 # The peer answers from its own checkout, naming the asker by path.
 PEER_A="$LANE"
