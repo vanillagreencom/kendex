@@ -353,6 +353,45 @@ fn gated_readiness(runner: &mut Runner) {
     ]);
 }
 
+/// Gate the runner's readiness on its harness having drawn `text`, which a
+/// stub draws after all it writes: the tmux shim joins the runner's tools
+/// and answers the job's first pane-field read of a pane it opened only
+/// then. The runtime ends a harness that misses its launch bound, so a wait
+/// after the launch cannot stand in for this one.
+fn gated_on_drawn(runner: &mut Runner, text: &str) {
+    let tools = runner.tools.take().unwrap_or_else(|| {
+        let tools = runner.state_dir().join("drawn-gate");
+        std::fs::create_dir(&tools).unwrap();
+        tools
+    });
+    let gate = drawn_gate(runner, &tools, text);
+    runner.env.extend(gate);
+    runner.tools = Some(tools);
+}
+
+/// The environment of [`gated_on_drawn`], its shim linked into `tools`.
+fn drawn_gate(runner: &Runner, tools: &Path, text: &str) -> [(String, String); 3] {
+    std::os::unix::fs::symlink(fixtures().join("tmux-hold/tmux"), tools.join("tmux")).unwrap();
+    let opened = runner.state_dir().join("hold.opened");
+    [
+        ("TMUX_REAL".to_owned(), which_tmux()),
+        ("TMUX_HOLD_OPENED".to_owned(), opened.display().to_string()),
+        ("TMUX_HOLD_READY_TEXT".to_owned(), text.to_owned()),
+    ]
+}
+
+/// The composer marker a `claude` stub draws.
+const COMPOSER: &str = "\u{276f}";
+
+/// What the `stub-record` stand-in of `harness` draws once its launch
+/// record is written.
+fn recorded_line(harness: &str) -> &'static str {
+    match harness {
+        "claude" => COMPOSER,
+        _ => "starting, no composer",
+    }
+}
+
 /// The fixture record on the test's own server at its real start, naming
 /// `pane`, with the predecessor identity given or none recorded.
 fn record_on(server: &Server, cwd: &Path, pane: &str, identity: Option<(u32, &str)>) -> Value {
@@ -1094,7 +1133,7 @@ fn a_live_transfer_with_a_delivered_brief_and_no_answer_keeps_the_predecessor() 
             path: &path,
             settings: &engine,
             state_dir: root.to_path_buf(),
-            close_grace: settings::Judged::of("close-grace", Ok(secs(1))),
+            close_grace: settings::Judged::of("close-grace", Ok(secs(15))),
             reach: effects::Reach {
                 mail_program: lane_mail().to_path_buf(),
                 mail_root: root.to_path_buf(),
@@ -1402,6 +1441,7 @@ fn a_named_claude_successor_signs_in_as_its_account_whatever_the_server_holds() 
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, "stub-record");
         runner.verify = Some(1);
+        gated_on_drawn(&mut runner, recorded_line(harness));
         runner.init_fleet();
         for (name, value) in [
             ("CLAUDE_CODE_OAUTH_TOKEN", "inherited"),
@@ -1990,13 +2030,16 @@ fn a_neighbour_session_s_turns_never_confirm_the_runner_s_delivery() {
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-mute");
     runner.verify = Some(2);
-    gated_readiness(&mut runner);
+    gated_on_drawn(&mut runner, COMPOSER);
     runner.init_fleet();
     let brief = runner.state_dir().join("handoff.md");
     std::fs::write(&brief, "HANDOFF\n").unwrap();
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     let neighbour = Neighbour::writing(runner.state_dir(), runner.state_dir(), 0, "user");
+    wait_until("the neighbour takes turns", SETTLE, || {
+        neighbour.user_turns() >= 2
+    });
     let mut request = transfer_request(&server, runner.state_dir());
     request["brief_file"] = json!(brief.display().to_string());
     runner.transfer_started(&request);
@@ -2646,6 +2689,9 @@ fn a_repeated_stop_with_an_unclaimed_job_does_not_start_a_second_job() {
         job,
         "the standing group is what holds the repeat: {report}"
     );
+    wait_until("the sleeper logged its launch", SETTLE, || {
+        launches(&log) > 0
+    });
     assert_eq!(launches(&log), 1, "a second job while the first stands");
     assert!(live(predecessor.pid()), "nothing retired the predecessor");
     end_sleeper(job);
@@ -5292,6 +5338,7 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
 
     let mut runner = register_runner(&server);
     runner.verify = Some(1);
+    gated_on_drawn(&mut runner, recorded_line("pi"));
     let root = runner.state_dir().join("pi-root");
     let seat = runner.state_dir().join("claude-seat");
     std::fs::create_dir_all(&root).unwrap();
@@ -5803,7 +5850,9 @@ fn an_abandonment_whose_runner_cannot_be_read_or_closed_holds_the_intent_open() 
         }
         // With the host answering again, the abandonment completes.
         runner.tools = None;
-        runner.env.retain(|(name, _)| name != "TMUX_FAIL_VERB");
+        runner
+            .env
+            .retain(|(name, _)| name != "TMUX_FAIL_VERB" && name != "ORCH_LANE_CLOSE_SECS");
         let report = runner.reconcile_one();
         assert_eq!(
             report["intent"]["outcome"], "failed",
@@ -6521,7 +6570,7 @@ fn a_job_failure_reaches_the_fleet_log_and_the_owner_once() {
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-mute");
     runner.verify = Some(2);
-    gated_readiness(&mut runner);
+    gated_on_drawn(&mut runner, COMPOSER);
     runner.init_fleet();
     let brief = runner.state_dir().join("handoff.md");
     std::fs::write(&brief, "HANDOFF\n").unwrap();
@@ -6576,6 +6625,7 @@ fn the_successor_is_launched_from_its_typed_fields_with_the_account_routed() {
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-record");
     runner.verify = Some(1);
+    gated_on_drawn(&mut runner, recorded_line("pi"));
     runner.init_fleet();
     let seat = dir.path().join("seat");
     let pi_home = dir.path().join("pi-home");
@@ -6698,6 +6748,7 @@ fn the_successor_is_launched_from_its_typed_fields_with_the_account_routed() {
     let seat = dir.path().join("copilot-home");
     std::fs::create_dir_all(&seat).unwrap();
     copilot_gate_passed(&mut runner, &seat);
+    gated_on_drawn(&mut runner, recorded_line("copilot"));
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     let mut copilot = pending(runner.state_dir());
@@ -7650,6 +7701,10 @@ fn a_signalled_controller_stop_never_refuses() {
     );
     assert!(live(predecessor.pid()), "the noop kill signalled nothing");
     runner.tools = None;
+    // This stop has to complete, so it runs under the product's grace.
+    runner
+        .env
+        .retain(|(name, _)| name != "ORCH_LANE_CLOSE_SECS");
     // Another writer of the record moves the generation under the open
     // intent.
     let mut fleet = runner.fleet();
@@ -7805,6 +7860,9 @@ fn a_repeat_after_a_claimed_job_starts_no_job_while_one_stands() {
         job,
         "the standing group is what holds the repeat: {report}"
     );
+    wait_until("the sleeper logged its launch", SETTLE, || {
+        launches(&log) > 0
+    });
     assert_eq!(launches(&log), 1, "a second job while the first stands");
     assert!(live(job));
     assert!(live(predecessor.pid()), "nothing retired the predecessor");
@@ -7875,6 +7933,9 @@ fn a_job_is_a_setsid_group_where_no_manager_lingers_and_a_job_that_exits_before_
         .join("intents")
         .join(format!("{id}.request"));
     assert!(request.exists(), "the request is kept for the job");
+    wait_until("the sleeper logged its launch", SETTLE, || {
+        launches(&log) > 0
+    });
     assert_eq!(launches(&log), 1);
     // The child exits before claiming: the reconcile reads the recorded
     // group gone and discharges the job, so the intent fails rather than
@@ -8977,7 +9038,8 @@ fn a_transfer_asked_with_effect_exit_answers_its_jobs_outcome_not_its_start() {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, stub);
-        runner.verify = Some(1);
+        // Only the row that fails waits its bound out.
+        runner.verify = (code == 3).then_some(1);
         runner.init_fleet();
         let predecessor = Owned::sleep();
         plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
@@ -9344,6 +9406,7 @@ fn the_callers_argv_reaches_the_launch_as_given_under_the_posture_it_spells() {
     let seat = dir.path().join("copilot-home");
     std::fs::create_dir_all(&seat).unwrap();
     copilot_gate_passed(&mut runner, &seat);
+    gated_on_drawn(&mut runner, recorded_line("copilot"));
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     let mut copilot = pending(runner.state_dir());
@@ -9870,6 +9933,10 @@ fn a_live_predecessor_after_a_timed_out_stop_is_re_signalled_by_the_reconcile() 
     assert_eq!(intent["obligations"]["signalled"], true);
     assert!(live(predecessor.pid()), "the predecessor outlived the stop");
     runner.tools = None;
+    // This stop has to complete, so it runs under the product's grace.
+    runner
+        .env
+        .retain(|(name, _)| name != "ORCH_LANE_CLOSE_SECS");
     let report = runner.reconcile_one();
     assert!(
         !live(predecessor.pid()),
@@ -9948,6 +10015,13 @@ read -r unused < '{}'
         read_helper_pid().is_some()
     });
     let helper_pid = read_helper_pid().unwrap();
+    // The owner ends a `kill` that outlasts its own bound. Stopped, it holds
+    // its guard and reaches no bound, however long the reads below take.
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &caller.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
     assert!(live(helper_pid));
     let fleet = runner.fleet();
     let recorded = fleet["intents"][0]["obligations"]["standing"]
@@ -9995,6 +10069,10 @@ exec /bin/kill \"$@\"
     });
     assert!(live(predecessor.pid()));
     runner.tools = None;
+    // This stop has to complete, so it runs under the product's grace.
+    runner
+        .env
+        .retain(|(name, _)| name != "ORCH_LANE_CLOSE_SECS");
     let replayed = runner.reconcile_one();
     assert_eq!(replayed["intent"]["outcome"], "confirmed", "{replayed}");
     assert!(!live(predecessor.pid()));
@@ -10063,6 +10141,7 @@ fn a_native_posture_keeps_a_narrower_permission_word_and_refuses_a_bypass_alias(
         plant_credential(&seat);
         plant_codex_credential(&seat);
         copilot_gate_passed(&mut runner, &seat);
+        gated_on_drawn(&mut runner, recorded_line(harness));
         let predecessor = Owned::sleep();
         plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
         let mut native = pending(runner.state_dir());
@@ -13479,6 +13558,9 @@ fn a_model_switch_whose_transfer_job_never_claims_is_handed_over_unconfirmed() {
     // The sleeper ends before any assertion, so a red row leaves none.
     let job = remaining(&intent["observation"], "job")["pid"].as_u64();
     if let Some(pid) = job {
+        wait_until("the sleeper logged its launch", SETTLE, || {
+            launches(&log) > 0
+        });
         end_sleeper(pid as u32);
     }
     let context: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
@@ -13886,6 +13968,7 @@ fn a_controller_resume_continues_the_recorded_session_in_each_harness_s_own_form
             std::fs::write(session.join("workspace.yaml"), "cwd: /r\n").unwrap();
             copilot_gate_passed(&mut runner, &home);
         }
+        gated_on_drawn(&mut runner, recorded_line(harness));
         let binaries = format!(
             "claude={},{harness}={}",
             stub("stub-resume").display(),
@@ -13950,6 +14033,7 @@ fn an_overseer_s_start_declares_its_pinned_model_to_the_review_as_a_lane_does() 
         } else {
             copilot_gate_passed(&mut runner, &home);
         }
+        gated_on_drawn(&mut runner, recorded_line(harness));
         let mut controller = pending(&cwd);
         controller["harness"] = json!(harness);
         controller["home"] = json!(home.display().to_string());
@@ -14045,7 +14129,10 @@ fn a_controller_with_no_account_runs_under_the_one_home_its_session_is_proved_an
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, stub_name);
-        runner.verify = Some(1);
+        if stub_name == "stub-record" {
+            runner.verify = Some(1);
+            gated_on_drawn(&mut runner, recorded_line(harness));
+        }
         runner.init_fleet();
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -14214,6 +14301,7 @@ fn a_pi_controller_resume_continues_by_the_session_file_its_pending_names() {
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, "stub-record");
         runner.verify = Some(1);
+        gated_on_drawn(&mut runner, recorded_line("pi"));
         runner.init_fleet();
         if case == "named" {
             hold_server(&server);
@@ -17623,7 +17711,8 @@ fn a_successor_that_never_comes_up_leaves_the_predecessor_running_and_its_record
     let server = Server::start(dir.path(), "fleet");
     let runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
-    let (scripts, bin, env, work) = walk_world(&runner, &[measured_account("bclaude", 5)]);
+    let (scripts, bin, mut env, work) = walk_world(&runner, &[measured_account("bclaude", 5)]);
+    env.extend(drawn_gate(&runner, &bin, "starting up, no composer yet"));
     let state = runner
         .state_dir()
         .join(agent_runtime::record::FLEET_FILE_NAME);
@@ -17712,6 +17801,7 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
     let seat = dir.path().join("copilot-home");
     std::fs::create_dir_all(&seat).unwrap();
     copilot_gate_passed(&mut runner, &seat);
+    gated_on_drawn(&mut runner, "copilot starting, no composer");
     // Opens its session under the `--session-id` its launch fixed as
     // Copilot CLI does, a workspace.yaml under the home's session-state,
     // then stands on a screen with no composer.
@@ -17879,6 +17969,8 @@ fn ken6137_a_pi_reconcile_checks_the_billed_seat_before_delivering() {
                 program.display(),
             ),
         );
+        // The stub draws after its start row stands.
+        await_drawn(&server, &pane, "stub frame 9.9");
         let identity = await_named(&server, &pane, "pi");
         let brief = root.join("brief");
         std::fs::write(&brief, "HANDOFF\n").unwrap();
@@ -17908,6 +18000,19 @@ fn ken6137_a_pi_reconcile_checks_the_billed_seat_before_delivering() {
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
             format!("pi={}", program.display()),
         ));
+        // The reconcile reads the brief's answer once, after its submit, so
+        // the submit returns once the stub has written that answer.
+        let tools = dir.path().join("answered-submit");
+        std::fs::create_dir(&tools).unwrap();
+        write_executable(
+            &tools.join("tmux"),
+            format!(
+                "#!/bin/bash\n'{}' \"$@\" || exit\ncase \" $* \" in\n  *' send-keys '*' Enter ')\n    until grep -rqs '\"stopReason\":\"stop\"' '{}'; do sleep 0.02; done ;;\nesac\n",
+                which_tmux(),
+                home.join("sessions").display(),
+            ),
+        );
+        runner.tools = Some(tools);
         let report = runner.reconcile_one();
         let observation = &report["intent"]["observation"];
         if same_seat {
@@ -17939,17 +18044,28 @@ fn ken6137_a_pi_reconcile_checks_the_billed_seat_before_delivering() {
 /// unproved, so the next walk moves on.
 #[test]
 fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_the_account() {
-    // the stub's screen, the note, the step it names
+    // the stub's screen, the last line it draws, the note, the step it names
     let rows = [
-        ("stub-first-run", "successor-asking", Some("folder-trust")),
+        (
+            "stub-first-run",
+            "Esc to cancel",
+            "successor-asking",
+            Some("folder-trust"),
+        ),
         (
             "stub-autocompact",
+            "esc to close",
             "successor-asking",
             Some("autocompact-default"),
         ),
-        ("stub-unnamed-dialog", "successor-not-ready", None),
+        (
+            "stub-unnamed-dialog",
+            "Esc to cancel",
+            "successor-not-ready",
+            None,
+        ),
     ];
-    for (screen, note, step) in rows {
+    for (screen, drawn, note, step) in rows {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         if screen == "stub-autocompact" {
@@ -17961,7 +18077,7 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
         }
         let runner = suite_runner(&server, "stub-confirm");
         runner.init_fleet();
-        let (scripts, bin, env, work) = walk_world(&runner, &[measured_account("bclaude", 5)]);
+        let (scripts, bin, mut env, work) = walk_world(&runner, &[measured_account("bclaude", 5)]);
         let state = runner
             .state_dir()
             .join(agent_runtime::record::FLEET_FILE_NAME);
@@ -17978,6 +18094,7 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
         let tools = dir.path().join("refuse-startup-cleanup");
         std::fs::create_dir(&tools).unwrap();
         std::os::unix::fs::symlink("kill", tools.join("kill")).unwrap();
+        env.extend(drawn_gate(&runner, &tools, drawn));
         let path = std::env::join_paths(
             std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
@@ -18124,7 +18241,7 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
     });
     let intent = runner.fleet()["intents"][0].clone();
     let pane = intent["phase"]["pane"].as_str().unwrap();
-    await_drawn(&server, pane, "Quick safety check:");
+    await_drawn(&server, pane, "Esc to cancel");
     let job = started["owner"]["pid"].as_u64().unwrap() as u32;
     let _ = std::process::Command::new("kill")
         .args(["-KILL", "--", &format!("-{job}")])
@@ -18747,6 +18864,7 @@ fn a_walled_successor_on_another_harness_runs_on_the_home_its_launch_prepared() 
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
     runner.verify = Some(1);
+    gated_on_drawn(&mut runner, recorded_line("codex"));
     runner.init_fleet();
     let work = runner.state_dir().to_path_buf();
     let spent = work.join("claude-a");
@@ -18867,6 +18985,7 @@ fn a_pi_successor_keeps_pi_s_own_root_and_bills_the_chosen_seat() {
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
     runner.verify = Some(1);
+    gated_on_drawn(&mut runner, recorded_line("pi"));
     runner.init_fleet();
     let work = runner.state_dir().to_path_buf();
     let home = work.join("home");
@@ -18895,6 +19014,7 @@ fn a_pi_successor_keeps_pi_s_own_root_and_bills_the_chosen_seat() {
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
     runner.verify = Some(1);
+    gated_on_drawn(&mut runner, recorded_line("pi"));
     runner.init_fleet();
     let work = runner.state_dir().to_path_buf();
     let spent = work.join("claude-a");
@@ -19233,6 +19353,7 @@ fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesse
     let (_, bin, env, work) = walk_world(&runner, &[measured_account("eclaude", 99), codex]);
     runner.tools = Some(bin);
     runner.env.extend(env);
+    gated_on_drawn(&mut runner, recorded_line("codex"));
     runner.env.push((
         "AGENT_RUNTIME_CONTROLLER_PREFERENCE".to_owned(),
         "claude:fable:high,codex:gpt-6.1-sol:high".to_owned(),
@@ -19257,6 +19378,7 @@ fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesse
         panic!("the overseer's pane reads")
     };
     server.send_line(&pane, "HANDOFF");
+    await_drawn(&server, &pane, "disabled Claude subscription access");
     let mut record = overseer_record(pid, &start_of(pid), &server, &work);
     record["pane"] = json!(pane);
     record["window"] = json!(fields.pane.window);
@@ -19950,6 +20072,7 @@ fn an_accountless_pi_successor_runs_on_the_pi_root_its_predecessor_kept() {
     let (_, bin, env, _) = walk_world(&runner, &[]);
     runner.tools = Some(bin);
     runner.env.extend(env);
+    gated_on_drawn(&mut runner, recorded_line("pi"));
     let work = runner.state_dir().to_path_buf();
     let root = work.join("custom-pi-root");
     let home = work.join("operator-home");
