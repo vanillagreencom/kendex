@@ -27562,3 +27562,247 @@ done
     let done = effect_report(&world.runner.op_fleet(&terminal_close(item)));
     assert_eq!(done["intent"]["outcome"], "confirmed", "{done}");
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_refuses_a_wrapper_lookup_in_its_named_account() {
+    let mut world = Confined::new();
+    let account = world.dir.path().join("named-seat");
+    let bin = account.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join("bwrap");
+    std::os::unix::fs::symlink(orch_runtime::ready::on_path("bwrap").unwrap(), &wrapper).unwrap();
+    let tools = world.runner.tools.clone().unwrap();
+    for tool in ["git", "setsid", "tmux"] {
+        let program = orch_runtime::ready::on_path(tool).unwrap();
+        std::os::unix::fs::symlink(program, tools.join(tool)).unwrap();
+    }
+    world.runner.env.extend([
+        (
+            "PATH".to_owned(),
+            format!("{}:{}", bin.display(), tools.display()),
+        ),
+        ("ORCH_LANE_NETWORK".to_owned(), "closed".to_owned()),
+    ]);
+    let original = world.runner.fleet();
+    let mut request = launch_request("KEN-6800", world.runner.state_dir());
+    request["account"] = json!(account);
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(
+        refusal_field(&reply(&out), "path").as_deref(),
+        wrapper.to_str(),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(refused_by(&out), "confinement-unavailable");
+    assert_eq!(world.runner.fleet(), original);
+    assert_eq!(world.server.panes().len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_npm_pi_task_reads_its_package_without_write_access() {
+    npm_task_keeps_package_read_only(
+        "pi",
+        "@earendil-works/pi-coding-agent",
+        "dist/bundle/cli.js",
+        false,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn npm_task_keeps_package_read_only(harness: &str, name: &str, launcher: &str, writable: bool) {
+    use agent_runtime::confine::{Grants, Word, launch_grants_path, linux_words};
+
+    let (_dir, root) = outside_tmp();
+    let home = root.join("home");
+    let bin = home.join(".local/bin");
+    let lib = home.join(".local/lib");
+    let package = lib.join("node_modules").join(name);
+    let entry = package.join(launcher);
+    let manifest = package.join("package.json");
+    let account = home.join(match harness {
+        "pi" => ".pi/agent",
+        "codex" => ".codex",
+        "copilot" => ".copilot",
+        _ => unreachable!("{harness}"),
+    });
+    let cwd = root.join("work");
+    let records = root.join("records");
+    let private = records.join("task");
+    let own = private.join("own");
+    let scratch = root.join("scratch");
+    let skills = root.join("skills");
+    for dir in [
+        &bin,
+        entry.parent().unwrap(),
+        &account,
+        &cwd,
+        &own,
+        &scratch,
+        &skills,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&manifest, json!({"name":name}).to_string()).unwrap();
+    write_executable(
+        &entry,
+        "#!/bin/sh\ncase \"$1\" in --version) echo 1.12.0;; *) exit 1;; esac\n",
+    );
+    let program = bin.join(harness);
+    std::os::unix::fs::symlink(&entry, &program).unwrap();
+    let request = root.join("request.json");
+    std::fs::write(
+        &request,
+        json!({
+            "harness":harness, "account":account, "model":(harness == "pi").then_some("openrouter/fixture"),
+            "cwd":cwd, "private":private, "own":own, "records":records,
+            "scratch":scratch, "skills":skills, "session_id":"fixture", "writable":[cwd],
+            "added":writable.then_some(&lib).into_iter().collect::<Vec<_>>(),
+            "readable":[], "terminal":null, "desktop":false, "browser":false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(binary())
+        .args(["--no-private-env", "task-launch"])
+        .arg(request)
+        .current_dir(&home)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    let result = &answer["result"];
+    if harness == "copilot" {
+        assert_eq!(result["refused"]["key"], "grant-project-input", "{answer}");
+        assert!(
+            result["refused"]["detail"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .any(|field| field == "grant-cause=copilot-capability-unread"),
+            "{answer}"
+        );
+        return;
+    }
+    assert_eq!(result["confinement"]["state"], "confined", "{answer}");
+    assert_eq!(result["program"], json!(program), "{answer}");
+    let grants: Grants = serde_json::from_value(result["grants"].clone()).unwrap();
+    if writable {
+        assert!(grants.read_only.contains(&package), "{answer}");
+    }
+    // The probe does not open a pane. Keep its copy of the launch inputs
+    // in the fixture instead of publishing them in the test runner's home.
+    std::fs::write(&grants.file, serde_json::to_vec(&grants).unwrap()).unwrap();
+    let input = launch_grants_path(&grants.file).unwrap();
+    let mut wrapped = Command::new("bwrap");
+    wrapped
+        .current_dir(&cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    for word in linux_words(&grants, &home).unwrap() {
+        let Word::Plain(word) = word else {
+            panic!("unexpected dynamic word: {word:?}");
+        };
+        let path = Path::new(&word);
+        wrapped.arg(if path == input { &grants.file } else { path });
+    }
+    let attempted = wrapped
+        .args([
+            "/bin/sh",
+            "-c",
+            "test -r \"$1/package.json\" && ! touch \"$1/probe\" && { [ -z \"$2\" ] || touch \"$2\"; }",
+            "_",
+        ])
+        .arg(&package)
+        .arg(if writable { lib.join("probe") } else { PathBuf::new() })
+        .output()
+        .unwrap();
+    assert!(attempted.status.success(), "{}", stderr(&attempted));
+    assert!(!package.join("probe").exists());
+    assert_eq!(lib.join("probe").is_file(), writable);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pi_task_keeps_its_npm_package_read_only() {
+    npm_task_keeps_package_read_only(
+        "pi",
+        "@earendil-works/pi-coding-agent",
+        "dist/bundle/cli.js",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_codex_task_keeps_its_npm_package_read_only() {
+    npm_task_keeps_package_read_only("codex", "@openai/codex", "bin/codex.js", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copilot_task_requires_its_npm_package_to_stay_read_only() {
+    npm_task_keeps_package_read_only("copilot", "@github/copilot", "npm-loader.js", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_keeps_its_path_npm_package_read_only() {
+    use agent_runtime::launch::shell_quote;
+
+    let mut world = Confined::new();
+    let home = world.dir.path().join("home");
+    world.plant_private_inputs(&home);
+    let lib = home.join(".local/lib");
+    let package = lib.join("node_modules/@openai/codex");
+    let sibling = package.with_file_name("fixture-sibling");
+    let launcher = package.join("bin/codex.js");
+    let bin = home.join(".local/bin");
+    for dir in [&bin, &sibling, launcher.parent().unwrap()] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(package.join("package.json"), r#"{"name":"@openai/codex"}"#).unwrap();
+    let stub = fixtures().join("stub-codex-first-turn/codex");
+    write_executable(
+        &launcher,
+        format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = --version ]; then echo 'codex-cli 0.140.0'; exit 0; fi
+test "$AGENT_RUNTIME_CONFINED" = 1
+test -r "$FIXTURE_NPM_PACKAGE/package.json"
+touch "$FIXTURE_NPM_PACKAGE/probe" 2>/dev/null || :
+touch "$FIXTURE_NPM_SIBLING/probe"
+exec {} "$@"
+"#,
+            shell_quote(stub.to_str().unwrap()),
+        ),
+    );
+    let codex = bin.join("codex");
+    std::os::unix::fs::symlink(launcher, &codex).unwrap();
+    let path = tool_path(&[world.runner.tools.as_deref().unwrap(), &bin]);
+    world.probe_env("PATH", &path);
+    world.probe_env("FIXTURE_NPM_PACKAGE", package.to_str().unwrap());
+    world.probe_env("FIXTURE_NPM_SIBLING", sibling.to_str().unwrap());
+    world.runner.env.extend([
+        ("PATH".into(), path),
+        ("ORCH_LANE_WRITABLE".into(), lib.display().to_string()),
+    ]);
+    let checkout = world.linked_worktree("ken-6800-npm");
+    let report = world.launch(&preapproved_codex_request(
+        "KEN-6800",
+        &checkout,
+        &home.join(".codex"),
+    ));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(observation["program"], json!(codex), "{report}");
+    assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+    assert!(sibling.join("probe").is_file(), "sibling probe missing");
+    assert!(
+        !package.join("probe").exists(),
+        "npm package must stay read-only"
+    );
+}

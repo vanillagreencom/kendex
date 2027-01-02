@@ -2705,6 +2705,7 @@ pub(super) fn of(
     }
     let mut lane_readable = Vec::new();
     let mut tool_reads_skipped = Vec::new();
+    let mut npm_package = None;
     let mut tool_accounts = Vec::new();
     if answer == Answer::Confined {
         let controller_sign_ins = controller_sign_ins(app_cache.as_deref());
@@ -2913,7 +2914,7 @@ pub(super) fn of(
         };
         tool_accounts.extend(views.private_targets.iter().cloned());
         let mut tool_inputs = lane_readable.clone();
-        tool_reads_skipped = tool_reads(
+        (tool_reads_skipped, npm_package) = tool_reads(
             home,
             runtime_dir.as_deref(),
             &tool_accounts,
@@ -3189,12 +3190,16 @@ pub(super) fn of(
     // The controller runs its own checkout's skills, which no linked worktree
     // holds.
     let skills = root.join(INSTALLED_SKILLS);
-    if answer == Answer::Confined
+    let skills = (answer == Answer::Confined
         && resolved(&settings.roots.project).as_ref() == Some(&root)
-        && std::fs::symlink_metadata(&skills).is_ok()
-    {
+        && std::fs::symlink_metadata(&skills).is_ok())
+    .then_some(skills);
+    if skills.is_some() || npm_package.is_some() {
         hold_programs(
-            [(skills, None)],
+            skills
+                .into_iter()
+                .chain(npm_package)
+                .map(|path| (path, None)),
             (&mut writable, &mut read_only),
             (&mut missing, &mut kept),
         )?;
@@ -3744,6 +3749,7 @@ fn task_plan(
         mut readable,
         selected,
         doubt,
+        npm_package,
     } = tool_view(settings, harness, Some(&account), &writes, Some(reserved))?;
     let tells = |error| Ok(TaskPlan::Computer(of_computer(error, doubt.as_ref())?));
     let selected = match selected {
@@ -3985,7 +3991,9 @@ fn task_plan(
     ]
     .map(|(name, form)| (project.join(name), Some(form)));
     hold_programs(
-        std::iter::once((task.skills.clone(), None)).chain(home),
+        std::iter::once((task.skills.clone(), None))
+            .chain(home)
+            .chain(npm_package.map(|path| (path, None))),
         (&mut writable, &mut read_only),
         (&mut missing, &mut kept),
     )?;
@@ -5175,6 +5183,13 @@ pub(super) fn worker_writes(
 ) -> Result<Vec<PathBuf>> {
     let mut writes = writable_beside_checkout(settings, true)?;
     writes.extend(checkout_writes(request));
+    writes.extend(
+        request
+            .account
+            .as_deref()
+            .map(Path::new)
+            .map(crate::archive::resolve),
+    );
     writes.push(crate::archive::resolve(&settings.roots.project));
     Ok(writes)
 }
@@ -5194,6 +5209,7 @@ fn checkout_writes(request: &crate::ops::LaunchLane) -> Vec<PathBuf> {
 struct ToolView {
     readable: Vec<PathBuf>,
     selected: Result<SelectedProgram>,
+    npm_package: Option<PathBuf>,
     /// Why the choice of the program, and its answer, prove nothing.
     doubt: Option<Doubt>,
 }
@@ -5256,7 +5272,7 @@ fn tool_view(
             task.hidden(entry)?;
         }
     }
-    tool_reads(
+    let (_, npm_package) = tool_reads(
         home,
         runtime.as_deref(),
         &accounts,
@@ -5314,6 +5330,7 @@ fn tool_view(
     Ok(ToolView {
         readable,
         selected,
+        npm_package,
         doubt: writable.or(unproved.map(again)),
     })
 }
@@ -5393,9 +5410,9 @@ fn tool_reads(
     path_harness: Option<Harness>,
     path: &str,
     readable: &mut Vec<PathBuf>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, Option<PathBuf>) {
     let Some(physical_home) = resolved(home) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let physical_runtime = runtime.and_then(resolved);
     let permitted = |name: &Path| {
@@ -5513,7 +5530,12 @@ fn tool_reads(
     let npm = match path_harness {
         Some(Harness::Codex) => Some(("codex", "@openai/codex", "bin/codex.js")),
         Some(Harness::Copilot) => Some(("copilot", "@github/copilot", "npm-loader.js")),
-        Some(Harness::Claude | Harness::Pi) | None => None,
+        Some(Harness::Pi) => Some((
+            "pi",
+            "@earendil-works/pi-coding-agent",
+            "dist/bundle/cli.js",
+        )),
+        Some(Harness::Claude) | None => None,
     }
     .map(|(binary, package, entry)| {
         (
@@ -5522,12 +5544,13 @@ fn tool_reads(
             entry,
         )
     });
+    let mut npm_package = None;
     for (name, dir) in programs {
         let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real)) else {
             continue;
         };
-        // Native Claude and global npm Codex install their launcher outside
-        // the directory that holds its payload.
+        // Native Claude and global npm packages install their launcher
+        // outside the directory that holds its payload.
         if path_harness == Some(Harness::Claude)
             && name.ends_with("claude")
             && real.parent() == Some(claude_versions.as_path())
@@ -5547,6 +5570,7 @@ fn tool_reads(
             && tool_program(&real, true)
         {
             inputs.insert(package.clone());
+            npm_package = Some(package.clone());
             inputs.insert(name);
             continue;
         }
@@ -5597,7 +5621,7 @@ fn tool_reads(
     // the physical input and recreates a link only for the named path.
     inputs.retain(|path| !readable.contains(path));
     readable.extend(inputs);
-    skipped
+    (skipped, npm_package)
 }
 
 /// Whether Fleet's renewer keeps a token for the checkout this command runs

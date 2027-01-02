@@ -579,11 +579,15 @@ class Task(Session):
                               "fix=orch's program is not there yet: launch the task again, "
                               "and run orch's setup if it fails again") from unread
             # An unbuilt orch tells of this computer only where no task can
-            # write the packages it builds from or a place for its tools. Claude and Copilot write none in their account.
-            tools = [Path(entry, fetch[2] or "gh") for entry in os.get_exec_path()]
+            # write the packages it builds from or a place for its tools.
+            tools = [Path(self.home, entry, fetch[2] or "gh") for entry in os.get_exec_path()]
             packages = [SKILLS, *(entry.resolve() for entry in SKILLS.iterdir()),
-                        *(path for tool in tools for path in (tool.absolute(), tool.resolve()))]
-            account = [record["account"]] if chosen["harness"] in ("codex", "pi") else []
+                        *(path for tool in tools for path in (tool, tool.resolve()))]
+            # The account folders are from agent-runtime's Harness::home_writes.
+            names = {"claude": ("projects", "sessions", "shell-snapshots", "session-env", "file-history",
+                                "plans", "tasks", "todos", "paste-cache", "telemetry"),
+                     "copilot": ("session-state",)}.get(chosen["harness"], ("",))
+            account = [Path(record["account"], name) for name in names]
             for folder in map(Path, (*writable, *added, record["scratch"], self.own, *account)):
                 folder = folder.resolve()
                 if place := next((place for place in packages
