@@ -1859,13 +1859,14 @@ fn a_full_start_ignores_a_base_and_refuses_unused_options() {
     assert!(run_file(&directory(&out), "start").contains("\nfinding-prefix=guard: \n"));
 }
 
-fn until(mut predicate: impl FnMut() -> bool) {
+fn until(predicate: impl FnMut() -> bool) {
+    until_or("producer did not reach its barrier", predicate);
+}
+
+fn until_or(failure: &str, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + JOB_BOUND;
     while !predicate() {
-        assert!(
-            Instant::now() < deadline,
-            "producer did not reach its barrier"
-        );
+        assert!(Instant::now() < deadline, "{failure}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -9395,12 +9396,20 @@ fn epoch_now() -> u64 {
         .as_secs()
 }
 
+/// Kills the group and waits until no process of it runs, since the signal's
+/// send returns before the kernel has ended them.
 fn kill_group(pid_file: &Path) {
-    if let Ok(pid) = fs::read_to_string(pid_file) {
-        let _ = program("kill")
-            .args(["-KILL", "--", &format!("-{}", pid.trim())])
-            .status();
-    }
+    let pgid: u32 = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _ = program("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .status();
+    until_or(&format!("killed group {pgid} still runs"), || {
+        agent_runtime::effects::job::pgid_reading(pgid) == agent_runtime::reading::Reading::Gone
+    });
 }
 
 #[test]
@@ -9595,12 +9604,8 @@ fn a_unit_run_is_stopped_by_its_recorded_unit_name_and_a_refused_stop_fails() {
         until(|| fs::read_to_string(&pid_file).is_ok_and(|p| p.ends_with('\n')));
         // The job ends, then the command group it led, so no sentinel is
         // written.
-        let command: Value =
-            serde_json::from_slice(&fs::read(Path::new(&dir).join("command")).unwrap()).unwrap();
         kill_group(&pid_file);
-        let _ = program("kill")
-            .args(["-KILL", "--", &format!("-{}", command["pid"])])
-            .status();
+        kill_group(&Path::new(&dir).join("pid"));
         fs::remove_file(&pid_file).unwrap();
         assert!(!Path::new(&dir).join("exit").exists());
         let out = three.entry(&["--stop", "--worktree", &wt], &extra);
