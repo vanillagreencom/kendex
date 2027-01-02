@@ -1009,30 +1009,18 @@ fn read_lane<'a>(
         (state, _) => state,
     };
     if let Some(screen) = host.screen {
-        let helper_turn = match current_rows {
-            Some(Reading::Live(row)) if overdue_wake_limit.is_some() => {
-                rows::pi_turn_with_working_helpers(row)
-            }
-            Some(_) | None => None,
-        };
-        let helper_idle = overdue_wake_limit
-            .zip(helper_turn)
-            .and_then(|(limit, turn)| {
-                if let Reading::Live(LaneVerdict::Idle { cause }) = turn {
-                    if screen.is_err() {
-                        *limit = Some("capture-unread".to_owned());
-                    }
-                    Some((
-                        limit,
-                        LaneState::Idle {
-                            capacity: false,
-                            cause,
-                        },
-                    ))
-                } else {
-                    None
+        let helper_idle = match (overdue_wake_limit, current_rows) {
+            (Some(limit), Some(Reading::Live(row)))
+                if let Some(Reading::Live(LaneVerdict::Idle { cause })) =
+                    rows::pi_turn_with_working_helpers(row) =>
+            {
+                if screen.is_err() {
+                    *limit = Some("capture-unread".to_owned());
                 }
-            });
+                Some((limit, cause))
+            }
+            _ => None,
+        };
         let inputs = Inputs {
             pane: None,
             process: Some(&ProcessReading::HarnessUp),
@@ -1042,22 +1030,26 @@ fn read_lane<'a>(
             account_room,
         };
         let state = judge_rows(classify_with(&inputs, |pane| {
-            let host_state = check_host_exit(pane);
-            if let Some((limit, turn)) = helper_idle {
-                // A helper can start a follow-up before Pi writes its next row.
-                if matches!(pane, LaneState::Idle { .. }) {
-                    return Some(turn);
-                }
-                let cause = if let LaneState::Unjudged { cause } = pane {
-                    cause
-                } else if *pane == LaneState::Working {
-                    "pane-working"
-                } else {
-                    "pane-not-idle"
-                };
-                *limit = Some(cause.to_owned());
+            if let Some(status) = check_host_exit(pane) {
+                return Some(status);
             }
-            host_state
+            let (limit, cause) = helper_idle?;
+            // A helper can start a follow-up before Pi writes its next row.
+            if matches!(pane, LaneState::Idle { .. }) {
+                return Some(LaneState::Idle {
+                    capacity: false,
+                    cause,
+                });
+            }
+            let cause = if let LaneState::Unjudged { cause } = pane {
+                cause
+            } else if *pane == LaneState::Working {
+                "pane-working"
+            } else {
+                "pane-not-idle"
+            };
+            *limit = Some(cause.to_owned());
+            None
         }));
         if status_overrode_pane {
             return unread(state);
@@ -1390,10 +1382,9 @@ pub(crate) fn judge(
         lane,
         socket,
         account_room,
-        false,
+        None,
         |scripts| Hosts::read(scripts, [lane]).of(lane),
     )
-    .0
 }
 
 pub(super) fn judge_with_capabilities(
@@ -1402,18 +1393,15 @@ pub(super) fn judge_with_capabilities(
     lane: &Lane,
     socket: Option<&Path>,
     account_room: Option<bool>,
-    overdue_mail: bool,
+    overdue_wake_limit: Option<&mut Option<String>>,
     capabilities: impl FnOnce(&Path) -> Result<Capabilities, String>,
-) -> (LaneState, Option<String>) {
+) -> LaneState {
     let saved = match crate::ops::lane::saved_tmux_reach(fleet_path, lane) {
         Ok(saved) => saved,
         Err(error) => {
-            return (
-                LaneState::Unreadable {
-                    cause: error.to_string(),
-                },
-                None,
-            );
+            return LaneState::Unreadable {
+                cause: error.to_string(),
+            };
         }
     };
     let scripts = super::overseer::scripts_dir(&settings.roots.project);
@@ -1430,17 +1418,16 @@ pub(super) fn judge_with_capabilities(
             .and_then(|reach| reach.socket),
     )
     .with_saved(saved);
-    let mut limit = None;
-    let observed = read_lane(
+    read_lane(
         lane,
         &readers,
         &sockets,
         host,
         account_room,
-        overdue_mail.then_some(&mut limit),
+        overdue_wake_limit,
         &scripts,
-    );
-    (observed.state, limit)
+    )
+    .state
 }
 
 /// The non-blank lines of `block`, the last `cap` of them.

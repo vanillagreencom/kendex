@@ -3676,14 +3676,39 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
     const WORKING: &str = "── ⠙ Working ──────────────────────────────────────────\n\n──────────────────────────────────────────────────────\n";
     let stop = json!({"at": STOP, "event": "Stop", "harness": "pi", "stop_reason": "stop", "working_agents": 2});
     let mail = Some("2027-01-02T08:08:00Z");
-    for (extra_row, mail_at, now, capture, should_send, blocked) in [
-        (None, None, DUE, Some(IDLE), false, None),
-        (None, mail, DUE - 1, Some(IDLE), false, None),
-        (None, mail, DUE, Some(IDLE), true, None),
+    for (extra_row, mail_at, now, capture, should_send, blocked, refused_resume) in [
+        (None, None, DUE, Some(IDLE), false, None, false),
+        (None, mail, DUE - 1, Some(IDLE), false, None, false),
+        (None, mail, DUE, Some(IDLE), true, None, false),
         // Pi can start a helper follow-up before its next tool or Stop row.
-        (None, mail, DUE, Some(WORKING), false, Some("pane-working")),
-        (None, mail, DUE, Some(""), false, Some("composer-undrawn")),
-        (None, mail, DUE, None, false, Some("capture-unread")),
+        (
+            None,
+            mail,
+            DUE,
+            Some(WORKING),
+            false,
+            Some("pane-working"),
+            false,
+        ),
+        (
+            None,
+            mail,
+            DUE,
+            Some(WORKING),
+            false,
+            Some("pane-working"),
+            true,
+        ),
+        (
+            None,
+            mail,
+            DUE,
+            Some(""),
+            false,
+            Some("composer-undrawn"),
+            false,
+        ),
+        (None, mail, DUE, None, false, Some("capture-unread"), false),
         (
             Some(json!({"at": DUE - 1, "event": "PreToolUse", "harness": "pi"})),
             mail,
@@ -3691,6 +3716,7 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
             Some(WORKING),
             false,
             None,
+            false,
         ),
         (
             Some(
@@ -3701,6 +3727,7 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
             Some(IDLE),
             false,
             None,
+            false,
         ),
         (
             Some(json!({"at": STOP + 1, "event": "Stop", "harness": "pi", "working_agents": null})),
@@ -3709,6 +3736,7 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
             Some(IDLE),
             false,
             None,
+            false,
         ),
     ] {
         let fleet = Fleet::new();
@@ -3718,6 +3746,24 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
             || json!({"exit": 1, "stderr": "provider could not capture the pane\n"}),
             |screen| json!({"stdout": screen}),
         );
+        if blocked.is_some() {
+            answers["capture --item KEN-1#3"] = json!({"stdout": IDLE});
+        }
+        if refused_resume {
+            // The lane duty asks for an error Stop's continuation. Capture fails
+            // both for the refusal and for the same pass's ordinary inbox read.
+            answers["capture --item KEN-1#2"] = json!({"exit": 1});
+            answers["capture --item KEN-1#3"] = json!({"exit": 1});
+            answers["capture --item KEN-1#4"] = json!({"stdout": IDLE});
+            let key = hosted_rows_key(&fleet);
+            let failed = json!({"at": DUE + 1, "event": "Stop", "harness": "pi", "stop_reason": "error", "working_agents": 0});
+            for attempt in [2, 3] {
+                answers[format!("{key}#{attempt}")] =
+                    json!({"stdout": format!("{stop}\n{failed}\n")});
+            }
+            let ended = json!({"at": DUE + 2, "event": "Stop", "harness": "pi", "stop_reason": "stop", "working_agents": 0});
+            answers[format!("{key}#4")] = json!({"stdout": format!("{stop}\n{failed}\n{ended}\n")});
+        }
         let rows = extra_row
             .as_ref()
             .map_or_else(|| format!("{stop}\n"), |row| format!("{stop}\n{row}\n"));
@@ -3810,13 +3856,85 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
                     ),
                     "{pass:?}"
                 );
-                let later = run_once(&mut body, &baseline, &clock).unwrap();
-                assert!(later.events.is_empty(), "{later:?}");
+                let mut next = baseline.clone();
+                if refused_resume {
+                    next.apply(Change::Set {
+                        kind: wake::RESUME_KIND.into(),
+                        identity: "KEN-1".into(),
+                        value: format!("error|%1|Some(2)|None|42|cause=error|pass:{}", DUE + 1),
+                    });
+                }
+                let later = run_once(&mut body, &next, &clock).unwrap();
+                if refused_resume {
+                    assert!(
+                        matches!(
+                            later.events.as_slice(),
+                            [watch::Event::IdleAfterReturn { .. }]
+                        ),
+                        "{later:?}"
+                    );
+                } else {
+                    assert!(later.events.is_empty(), "{later:?}");
+                }
                 assert!(sent(&fleet).is_empty());
+                let idle = run_once(&mut body, &baseline, &clock).unwrap();
+                assert_eq!(
+                    sent(&fleet),
+                    [inbox_line()],
+                    "{expected} refused_resume={refused_resume}: {idle:?}"
+                );
+                assert!(
+                    matches!(
+                        idle.events.as_slice(),
+                        [
+                            watch::Event::IdleUnread { .. },
+                            watch::Event::WakeUnconfirmed { .. }
+                        ]
+                    ),
+                    "{idle:?}"
+                );
+                let repeated = run_once(&mut body, &baseline, &clock).unwrap();
+                assert!(repeated.events.is_empty(), "{repeated:?}");
+                assert_eq!(sent(&fleet), [inbox_line()]);
             } else {
                 assert!(pass.events.is_empty(), "{pass:?}");
             }
         }
+    }
+}
+
+#[test]
+fn a_pi_turn_ended_with_helpers_defers_to_the_current_provider_status() {
+    for reply in [json!({"stdout": "exited\n"}), json!({"exit": 1})] {
+        let fleet = Fleet::new();
+        let mut answers = receipt_answers(&fleet);
+        answers["status --item KEN-1 --harness pi"] = json!({"stdout": "running\n"});
+        answers["status --item KEN-1 --harness pi#2"] = reply;
+        answers["capture --item KEN-1"] = json!({"stdout": ""});
+        answers[hosted_rows_key(&fleet)] =
+            json!({"stdout": "{\"event\":\"Stop\",\"harness\":\"pi\",\"working_agents\":2}\n"});
+        let (mut lane, log) = viewed_lane(&fleet, answers);
+        lane["harness"] = json!("pi");
+        fleet.set_lanes(vec![lane]);
+
+        let mut baseline = unread(&[("KEN-1", "m-1")]);
+        // The mail duty has reported directive 1 overdue above cursor 0.
+        baseline.apply(Change::Set {
+            kind: "directive".into(),
+            identity: "KEN-1".into(),
+            value: "0 1:0 m-1".into(),
+        });
+        let pass = run_once(&mut short_hosted_body(&fleet), &baseline, &FakeClock::new()).unwrap();
+        assert_eq!(
+            calls(&log)
+                .iter()
+                .filter(|call| call.ends_with(" status --item KEN-1 --harness pi"))
+                .count(),
+            2,
+        );
+        assert!(sent(&fleet).is_empty());
+        assert!(pass.events.is_empty(), "{pass:?}");
+        assert!(fleet.mark("KEN-1").is_none());
     }
 }
 
