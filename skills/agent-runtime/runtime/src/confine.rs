@@ -1523,13 +1523,60 @@ impl LinkRecords {
         }
     }
 
-    /// Record `folder` before a worker first writes it, and answer the links
-    /// this record trusts. A standing record stays as it is.
-    pub fn record(&self, folder: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    /// Record each of `folders` before a worker first writes it, and answer
+    /// the links these records trust. A standing record stays as it is. All
+    /// are judged before the first is written, so an owner's links in a folder
+    /// and in one inside it are both his.
+    pub fn record<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let mut new = Vec::new();
+        for folder in folders {
+            if let Some(file) = self.file(folder).filter(|file| !file.exists()) {
+                new.push((folder, file, self.owned(folder)?));
+            }
+        }
+        // An inner folder's record stands first, so another start never finds
+        // an outer one alone and leaves out the owner's links of the inner.
+        new.sort_by_key(|(folder, ..)| std::cmp::Reverse(folder.components().count()));
+        let mut trusted = Vec::new();
+        for (folder, file, links) in new {
+            let failed = |error| Error::io("record links", folder, error);
+            let root = file.parent().expect("a record has a folder");
+            std::fs::create_dir_all(root).map_err(failed)?;
+            let staged = file.with_extension(std::process::id().to_string());
+            let text = serde_json::to_vec(&links).expect("links serialize");
+            std::fs::write(&staged, text).map_err(failed)?;
+            // A link never replaces a file: of two starts at once, one writes it.
+            let written = std::fs::hard_link(&staged, &file);
+            std::fs::remove_file(&staged).map_err(failed)?;
+            match written {
+                Ok(()) => trusted.extend(
+                    links
+                        .into_iter()
+                        .map(|(name, text)| (folder.join(name), text)),
+                ),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        Ok(trusted)
+    }
+
+    /// Whether a folder around `folder` has a record, or one that cannot be
+    /// read. A new record of `folder` then leaves out each link it refuses.
+    fn around(&self, folder: &Path) -> bool {
+        let mut outer = folder.ancestors().skip(1);
+        outer.any(|dir| !matches!(self.read(dir), Ok(None)))
+    }
+
+    /// The links at the top of `folder`, which has no record. Where a folder
+    /// around it has one, a worker could have made them, so those the standing
+    /// records refuse are left out, and the text comes from the walk that
+    /// judged it.
+    fn owned(&self, folder: &Path) -> Result<Links> {
         let failed = |error| Error::io("record links", folder, error);
-        let Some(file) = self.file(folder).filter(|file| !file.exists()) else {
-            return Ok(Vec::new());
-        };
         let mut links = Links::new();
         let entries = match std::fs::read_dir(folder) {
             Ok(entries) => Some(entries),
@@ -1537,28 +1584,28 @@ impl LinkRecords {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(failed(error)),
         };
+        // Not by the folders a worker may read: a task could write one through
+        // the link.
+        let before = LinkRecords {
+            dir: self.dir.clone(),
+            readable: Vec::new(),
+        };
+        let around = self.around(folder);
         for entry in entries.into_iter().flatten() {
             let entry = entry.map_err(failed)?;
-            if let Ok(text) = std::fs::read_link(entry.path()) {
+            let at = entry.path();
+            let text = if around {
+                let first = before.resolve(&at).ok();
+                let first = first.and_then(|followed| followed.links.into_iter().next());
+                first.filter(|(link, _)| *link == at).map(|(_, text)| text)
+            } else {
+                std::fs::read_link(&at).ok()
+            };
+            if let Some(text) = text {
                 links.insert(entry.file_name().to_string_lossy().into_owned(), text);
             }
         }
-        let root = file.parent().expect("a record has a folder");
-        std::fs::create_dir_all(root).map_err(failed)?;
-        let staged = file.with_extension(std::process::id().to_string());
-        let text = serde_json::to_vec(&links).expect("links serialize");
-        std::fs::write(&staged, text).map_err(failed)?;
-        // A link never replaces a file: of two starts at once, one writes it.
-        let written = std::fs::hard_link(&staged, &file);
-        std::fs::remove_file(&staged).map_err(failed)?;
-        match written {
-            Ok(()) => Ok(links
-                .into_iter()
-                .map(|(name, text)| (folder.join(name), text))
-                .collect()),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(Vec::new()),
-            Err(error) => Err(failed(error)),
-        }
+        Ok(links)
     }
 
     /// Where `path` leads: the one way from a name to a place a worker's view
@@ -1605,7 +1652,7 @@ impl LinkRecords {
             place.starts_with(folder) || self.readable.iter().any(|dir| place.starts_with(dir))
         };
         match deep.iter().find(|(_, folder, _)| !held(folder)) {
-            Some((link, folder, record)) => Err(changed(link, folder, record)),
+            Some((link, folder, record)) => Err(changed(self, link, folder, record)),
             None => Ok(Followed { place, links }),
         }
     }
@@ -1619,7 +1666,7 @@ impl LinkRecords {
             && let Some((file, links)) = self.read(folder)?
             && links.contains_key(name)
         {
-            return Err(changed(at, folder, &(file, links)));
+            return Err(changed(self, at, folder, &(file, links)));
         }
         Ok(())
     }
@@ -1641,7 +1688,7 @@ impl LinkRecords {
             } else if known(&record.1, link, text) {
                 Ok(None)
             } else {
-                Err(changed(link, folder, &record))
+                Err(changed(self, link, folder, &record))
             };
         }
         Ok(None)
@@ -1725,8 +1772,14 @@ pub fn held_entry(name: &str) -> bool {
 
 /// The refusal of `entry`, which differs from the record `file` of `folder`.
 /// It names each entry there that differs, since its command accepts whatever
-/// stands at the folder's top. No record holds an entry below that.
-fn changed(entry: &Path, folder: &Path, (file, links): &(PathBuf, Links)) -> Error {
+/// stands at the folder's top. Where a folder around it has a record too, a new
+/// one of `folder` leaves the entry out again, so the refusal names no command.
+fn changed(
+    rule: &LinkRecords,
+    entry: &Path,
+    folder: &Path,
+    (file, links): &(PathBuf, Links),
+) -> Error {
     let standing = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let mut entries: std::collections::BTreeSet<_> = standing.map(|entry| entry.path()).collect();
     entries.extend(links.keys().map(|name| folder.join(name)));
@@ -1749,8 +1802,12 @@ fn changed(entry: &Path, folder: &Path, (file, links): &(PathBuf, Links)) -> Err
         said.push(format!("{} {was}is {now}", at.display()));
     }
     let file = crate::launch::shell_quote(&file.display().to_string());
-    let fix = if entry.parent() == Some(folder) {
+    let recorded = |name: &OsStr| name.to_str().is_some_and(|name| links.contains_key(name));
+    let top = entry.parent() == Some(folder);
+    let fix = if top && !rule.around(folder) {
         format!("if you made each change, run: rm {file}")
+    } else if top && entry.file_name().is_some_and(recorded) {
+        "put the recorded link back, or name the real path".to_owned()
     } else {
         "name the real path, or remove the link".to_owned()
     };
@@ -2113,7 +2170,7 @@ fn pinned(lines: &[(String, String)], command: &[OsString]) -> Vec<OsString> {
 )]
 fn run_pinned(bwrap: &Path, words: &[OsString]) -> Result<std::process::ExitStatus> {
     use std::io::{Read as _, Seek as _};
-    use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::process::CommandExt as _;
 
@@ -2123,16 +2180,24 @@ fn run_pinned(bwrap: &Path, words: &[OsString]) -> Result<std::process::ExitStat
         .position(|word| word == "--")
         .ok_or_else(|| Error::refused("wrapper-step-arguments", &[]))?;
     let (own, command) = (&words[..end], &words[end + 1..]);
-    // SAFETY: the start line opened these descriptors for this process, and
-    // each is cloned before use; an absent one fails the clone.
-    let inherited = |fd| unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned();
+    // The start line opens 3 and `closed_network::join` opens 4, which its
+    // caller holds.
+    let inherited = |fd| {
+        // SAFETY: fcntl takes numbers alone and fails for an absent descriptor.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: F_DUPFD_CLOEXEC just opened `copy`, and no other owner has it.
+        Ok(unsafe { std::fs::File::from_raw_fd(copy) })
+    };
     let mut options = Vec::new();
     let mut rewound = Vec::new();
     if let [name, fd, ..] = own
         && name == "--args"
         && fd == "3"
     {
-        let mut file = std::fs::File::from(inherited(3).map_err(failed)?);
+        let mut file = inherited(3).map_err(failed)?;
         let mut text = Vec::new();
         file.read_to_end(&mut text).map_err(failed)?;
         let text = text.strip_suffix(b"\0").unwrap_or(&text);
@@ -2143,7 +2208,7 @@ fn run_pinned(bwrap: &Path, words: &[OsString]) -> Result<std::process::ExitStat
         rewound.push(file);
     }
     if options.iter().any(|word| word == "--ro-bind-data") {
-        rewound.push(inherited(RESOLVER_FD).map_err(failed)?.into());
+        rewound.push(inherited(RESOLVER_FD).map_err(failed)?);
     }
     options.extend_from_slice(own);
     let limit = OpenFiles::raise().map_err(failed)?;
@@ -3999,6 +4064,74 @@ mod tests {
             assert!(
                 matches!(view.check_aliases(Path::new(source), system), Err(Error::Refused { key, .. }) if key == cause)
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_s_readable_folder_makes_no_link_the_owner_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (work, shared) = (root.join("work"), root.join("shared"));
+        let sub = work.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let task = LinkRecords::of(&root.join("state"));
+        let worker = LinkRecords {
+            readable: vec![shared.clone()],
+            ..task.clone()
+        };
+        worker.record([&work]).unwrap();
+        let link = sub.join("out");
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+        assert_eq!(worker.record([&sub]).unwrap(), []);
+        assert!(
+            task.follow(&link)
+                .is_err_and(|error| error.key() == LINK_CHANGED)
+        );
+    }
+
+    /// A command that removes a record accepts the folder's top only where no
+    /// folder around it has one. The recorded link put back starts in each case.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_names_a_command_only_where_it_accepts_the_entry() {
+        use std::os::unix::fs::symlink;
+        for around in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (work, owner) = (root.join("work"), root.join("owner"));
+            let git = work.join("git");
+            std::fs::create_dir_all(&git).unwrap();
+            let rule = LinkRecords::of(&root.join("state"));
+            let link = git.join("config");
+            symlink(&owner, &link).unwrap();
+            let folders = [git.clone(), work];
+            let recorded = if around { &folders[..] } else { &folders[..1] };
+            rule.record(recorded).unwrap();
+            for case in ["changed", "gone", "replaced", "new"] {
+                let at = if case == "new" {
+                    git.join("hooks")
+                } else {
+                    std::fs::remove_file(&link).unwrap();
+                    link.clone()
+                };
+                match case {
+                    "changed" | "new" => symlink(root.join("other"), &at).unwrap(),
+                    "replaced" => std::fs::write(&at, "").unwrap(),
+                    _ => {}
+                }
+                let Err(Error::Refused { fields, .. }) = rule.follow(&at) else {
+                    panic!("{case} around={around}: followed");
+                };
+                let (_, fix) = fields.iter().find(|(key, _)| key == "fix").unwrap();
+                assert_eq!(fix.contains("run: rm "), !around, "{case}: {fix}");
+                let _ = std::fs::remove_file(&at);
+                if case != "new" {
+                    symlink(&owner, &link).unwrap();
+                }
+                assert!(rule.follow(&link).is_ok(), "{case} around={around}");
+            }
         }
     }
 
