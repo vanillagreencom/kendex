@@ -6258,7 +6258,7 @@ fn expired_codex_world(aliases: &[&str]) -> (World, String) {
 fn record_links_of(world: &World, alias: &str) {
     let place = PathBuf::from(world.dir(alias)).canonicalize().unwrap();
     agent_runtime::confine::LinkRecords::of(world.path())
-        .record(&place)
+        .record([&place])
         .unwrap();
 }
 
