@@ -2294,8 +2294,23 @@ esac
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
+        // While its shell starts, a pane's command can read `sh`, then `tmux`,
+        // then `sh` again, so the command does not show that the shell stands.
+        // The screen stays empty until the shell draws its prompt.
+        let prompt = |id| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while private
+                .ask(&["capture-pane", "-p", "-t", id])
+                .trim()
+                .is_empty()
+            {
+                assert!(std::time::Instant::now() < deadline, "{id} drew no prompt");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
         let sole = exit("%0");
         private.ask(&["respawn-pane", "-t", &sole.id]);
+        prompt(&sole.id);
         let revived = pane_fields(server, &sole.id);
         assert!(matches!(revived, Reading::Live(_)));
         assert_eq!(close_dead_pane(&sole), RetiredPane::Preserved);
@@ -2310,6 +2325,7 @@ esac
             "-F",
             "#{pane_id}",
         ]);
+        prompt(&second);
         let Reading::Live(second_live) = pane_fields(server, &second) else {
             panic!("the second pane stands while its sibling is live");
         };
