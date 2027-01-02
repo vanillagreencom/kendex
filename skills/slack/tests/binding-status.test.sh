@@ -59,6 +59,8 @@ assert_eq "$RC=$(field "$LINE" slack-relay)=$(field "$LINE" state)" "0=$OTHER=ok
 
 # A record-only mutant no longer reads binding.json and misses the failure.
 sk_mutant record-only verbs.py 'root / "tmp/slack/binding\.json"' 'root / "tmp/slack/status.json"'
+jq '.last_poll = now' "$STATUS" > "$SK_TMP/status.json" || exit 1
+cp "$SK_TMP/status.json" "$STATUS" || exit 1
 sk_run -- listen --status --root "$ROOT"
 assert_eq "$(field "$OUT" state)=$(field "$OUT" cause)" "ok=" "control: reading only the relay record misses the deleted binding"
 sk_bin_reset

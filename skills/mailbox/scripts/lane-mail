@@ -92,8 +92,11 @@ on stdout in place of the final read state.
               a forward. It takes no --progress, --attach or --top-level.
               Compatible clients show the text only on the asking screen.
   wait --item ITEM --id MSGID [--timeout S] [--interval S]
-              block until an answer with re=MSGID appears in to-lane.jsonl and
-              print its text; exit 124 at --timeout. The whole file is
+              wait for a reply and print its text. In a worker mailbox, MSGID
+              must identify an ask this item sent; otherwise exit 2 with
+              wait-not-ask=MSGID. wait returns only the answer to an ask.
+              Read replies to notices with lane-mail inbox.
+              Exit 124 at --timeout. The whole file is
               searched, so a restarted lane still finds an answer that arrived
               while it was gone. Before advancing the read cursor, hand
               every preceding unread envelope to the lane on stderr;
@@ -797,7 +800,7 @@ overseer-only, not-owner-ask, overseer-unreadable, no-reader, reader-unjudged,
 command-missing, orch-missing, file-unreadable, root-unresolved, repo-unresolved, repo-self,
 lane-foreign, mailbox-unsafe, cursor-invalid, duplicate, lock-failed,
 write-failed, host-append, host-unreachable, mail-read-failed, host-busy,
-host-peer-call, host-peer-transport, peer-envelope, timeout, item-case-variant,
+host-peer-call, host-peer-transport, peer-envelope, wait-not-ask, timeout, item-case-variant,
 mailbox-missing, retention-invalid, archive-failed, archived, envelope-invalid, set-aside,
 host-root-required, host-route-missing, state-unreadable, worktree-absent, channel-session,
 session-unrecorded, session-archived, session-send-failed.
@@ -866,7 +869,7 @@ USAGE
 # explanation follows, then whatever the failing command itself wrote, captured
 # at the site so nothing precedes the key.
 lm_message() { # KEY VALUE
-  local text sep='=' reader_outcome='The note or ask landed, and'
+  local text inbox_command sep='=' reader_outcome='The note or ask landed, and'
   [ "${REQUIRE_READER:-0}" -eq 0 ] || reader_outcome='Nothing was appended because'
   case "$1" in
     verb-invalid) text='No such command. Run lane-mail --help.' ;;
@@ -908,6 +911,13 @@ terminal='"${LM_READER_TERMINAL:-none}" ;;
     mail-read-failed) text='The hosted mailbox could not be read, so the read is refused rather than reported as empty.' ;;
     host-busy) text='orch-runtime host refused the call at the per-home bound on provider calls, so the mailbox was neither read nor written and the host was not judged. Run the verb again; the line below is the one the runtime printed.' ;;
     timeout) text='No answer to this ask arrived before --timeout.' ;;
+    wait-not-ask)
+      printf -v inbox_command 'lane-mail inbox --item %q' "$ITEM"
+      if [[ "$OPTS_GIVEN" == *"--root$NL"* ]]; then
+        printf -v inbox_command '%s --root %q' "$inbox_command" "$ROOT"
+      fi
+      text="This item did not send an ask with that ID. lane-mail wait returns only the answer to an ask. End your turn, or run this command to read a later reply:
+$inbox_command" ;;
     mail) text='Overseer mail landed in this lane mailbox. Run the command below and act on every envelope it prints, answers and directives alike, as its text directs.' ;;
     mailbox-missing) text='The mailbox directory is not there, so no watch of it can wake the lane and no compact --set-aside can repair it. Run the command from the lane worktree, or with --root naming it, for the item its launch created; a hosted lane'"'"'s mailbox is on its host.' ;;
     minutes-invalid) text='The option, or ORCH_ASK_WAIT_MINUTES, takes a non-negative integer number of minutes.' ;;
@@ -3414,16 +3424,16 @@ lm_guard_close() { # FILE
 }
 
 # The ask in to-overseer.jsonl with that id, into ASK_JSON, read through
-# lm_fetch as every read of this mailbox is: the one judge of what an ask is,
-# for the resolve that closes one and the reply that names one. In the
-# overseer mailbox resolve accepts any ask; replies require an owner ask.
+# lm_fetch as every read of this mailbox is: the one judge of what an ask is.
+# In the overseer mailbox resolve accepts both owner and peer asks; replies
+# require an owner ask.
 # In a lane's mailbox, it is the lane's own ask, which
 # names no audience. Returns 1 with ASK_JSON empty where no such ask stands.
 ASK_JSON=""
 lm_ask_find() { # ID [OUTBOUND]
   local to=""
   [ "$ITEM" != overseer ] || to=owner
-  lm_fetch "$TO_OVERSEER" "$WORK_DIR/ask.raw"
+  lm_fetch "$TO_OVERSEER" "$WORK_DIR/ask.raw" || exit "$?"
   lm_terminated "$WORK_DIR/ask.raw" "$WORK_DIR/ask.jsonl"
   if ! ASK_JSON="$(lm_objects "$WORK_DIR/ask.jsonl" |
     jq -c --arg id "$1" --arg to "$to" --arg verb "$VERB" --arg outbound "${2:-}" '
@@ -4461,6 +4471,8 @@ case "$VERB" in
     [ -n "$MSGID" ] || refuse option-required --id
     lm_seconds --timeout "$TIMEOUT"
     lm_seconds --interval "$INTERVAL"
+    # A peer ask can reach the other overseer even when its local copy fails.
+    [ "$ITEM" = overseer ] || lm_ask_find "$MSGID" || refuse wait-not-ask "$MSGID"
     START="$(date -u +%s)"
     while :; do
       lm_fetch "$TO_LANE" "$WORK_DIR/lane.raw"

@@ -91,6 +91,35 @@ text() { # NAME CONTENT
 
 echo "=== lane-mail ==="
 
+wait_refuses_notice() {
+  local id state command
+  local -a root_args
+  new_lane 'wait notice'
+  lm notice --item KEN-1 --file "$(text n 'Rebased onto main.')"
+  assert_eq "$RC" 0 "notice sends successfully"
+  id="$(jq -er '.id' < "$LANE/tmp/lane-mail/KEN-1/to-overseer.jsonl")"
+  for state in unanswered answered; do
+    root_args=()
+    command='lane-mail inbox --item KEN-1'
+    if [ "$state" = answered ]; then
+      lm send --item KEN-1 --root "$LANE" --re "$id" --file "$(text a 'Thanks.')"
+      assert_eq "$RC" 0 "a reply to the notice is delivered"
+      root_args=(--root '../wait notice')
+      command+=' --root ../wait\ notice'
+    fi
+    clock_lm wait --item KEN-1 --id "$id" --timeout 1 --interval 1 ${root_args[@]+"${root_args[@]}"}
+    assert_eq "$RC=$ERR=$OUT=$SLEPT" "2=lane-mail: wait-not-ask=$id==0" \
+      "wait refuses an $state notice before sleeping or returning a reply"
+    assert_eq "$(sed -n '2,$p' "$TMP_ROOT/err")" \
+      "This item did not send an ask with that ID. lane-mail wait returns only the answer to an ask. End your turn, or run this command to read a later reply:
+$command" "the $state refusal gives a runnable inbox command"
+  done
+  lm inbox --item KEN-1
+  assert_eq "$RC=$(jq -r '[.kind, .re, .text] | join(" ")' <<<"$OUT")" "0=answer $id Thanks." \
+    "inbox delivers the notice reply that wait refused to read"
+}
+wait_refuses_notice
+
 hosted_send_refused() {
   new_lane hosted_send
   local state="$LANE/tmp/workflow-state-oversee.json" box="$LANE/tmp/lane-mail/KEN-1/to-lane.jsonl"
@@ -161,7 +190,9 @@ root_reads() {
     lm "$verb" --item KEN-1 --root "$TMP_ROOT/read-directory" ${args[@]+"${args[@]}"}
     assert_eq "$RC=$ERR" '0=' "$verb: reads keep their existing directory root contract"
   done
-  clock_lm wait --item KEN-1 --root "$TMP_ROOT/read-directory" --id missing --timeout 1 --interval 1
+  printf '{"id":"read-ask","kind":"ask","from":"KEN-1","text":"Wait outside Git?"}\n' \
+    > "$TMP_ROOT/read-directory/tmp/lane-mail/KEN-1/to-overseer.jsonl"
+  clock_lm wait --item KEN-1 --root "$TMP_ROOT/read-directory" --id read-ask --timeout 1 --interval 1
   assert_eq "$RC" 124 'wait: a read timeout keeps its existing directory root contract'
 }
 root_reads
@@ -721,15 +752,17 @@ assert_eq "$(tail -n +2 <<<"$OUT" | jq -rs 'map(.text) | join(",")')" "whole,aft
 # that mailbox before any Jarvis read: the lane's cursor stands past the damage
 # and the overseer's own count does not, so each box's floor is its own count.
 WORLD_ITEM=""
-damaged_world() { # NAME damaged|torn|passed|lane-passed
-  local box i
+damaged_world() { # NAME damaged|damaged-wait|torn|passed|lane-passed
+  local box i kind
   new_lane "$1"
   WORLD_ITEM=KEN-1
   case $2 in passed | lane-passed) WORLD_ITEM=overseer ;; esac
   box="$LANE/tmp/lane-mail/$WORLD_ITEM"
   mkdir -p "$box"
   for i in 1 2 3 4 5 6 7; do
-    printf '{"id":"n%s","kind":"notice","at":"2026-11-26T00:00:00Z","text":"n%s"}\n' "$i" "$i" >> "$box/to-overseer.jsonl"
+    kind=notice
+    [ "$2:$i" != damaged-wait:1 ] || kind=ask
+    printf '{"id":"n%s","kind":"%s","at":"2026-11-26T00:00:00Z","text":"n%s"}\n' "$i" "$kind" "$i" >> "$box/to-overseer.jsonl"
     printf '{"id":"d%s","kind":"directive","at":"2026-11-26T00:00:00Z","text":"d%s"}\n' "$i" "$i" >> "$box/to-lane.jsonl"
   done
   printf '7\n' > "$box/to-lane.cursor"
@@ -762,7 +795,7 @@ DAMAGED_ROWS=(
   "inbox|damaged|2=lane-mail: envelope-invalid path=@BOX@/to-lane.jsonl line=8=|7"
   "inbox --peek|damaged|2=lane-mail: envelope-invalid path=@BOX@/to-lane.jsonl line=8=|7"
   "inbox --ack 9|damaged|2=lane-mail: envelope-invalid path=@BOX@/to-lane.jsonl line=8=|7"
-  "wait --id n1 --timeout 1|damaged|2=lane-mail: envelope-invalid path=@BOX@/to-lane.jsonl line=8=|7"
+  "wait --id n1 --timeout 1|damaged-wait|2=lane-mail: envelope-invalid path=@BOX@/to-lane.jsonl line=8=|7"
   "events --box to-lane --after 8|damaged|0==count=9 first=d1 a9|7"
   "drain --after 8|damaged|0==count=9 first=n1 n9|7"
   "events --box to-lane --after 7|torn|0==count=9 first=d1 a9|7"
@@ -969,6 +1002,8 @@ assert_eq "$(jq -r 'select(.kind == "ask") | .id' <<<"$OUT")" "$PEER_ASK" "the a
 # judged by its cursor, so a read takes it off the list.
 assert_eq "$(jq -r 'select(.kind == "directive") | .text' <<<"$OUT")" "Owner note." \
   "pending lists a directive the mailbox's cursor has not passed"
+clock_lm wait --item overseer --id "$PEER_ASK" --timeout 1 --interval 1
+assert_eq "$RC=$ERR=$SLEPT" "124=lane-mail: timeout=$PEER_ASK=1" "wait polls for an unanswered peer ask"
 
 # The peer answers from its own checkout, naming the asker by path.
 PEER_A="$LANE"
@@ -1133,15 +1168,19 @@ assert_eq "$RC=$(jq -rs 'map(select(.text == "Same words.")) | map(.kind) | join
   "an ask and a directive of the same words are two messages, and both land"
 LANE="$PEER_A"
 
-# A delivered ask the caller cannot wait on is the failure the id closes: the
-# peer holds it, so the id it was given is the only way back to the answer.
+# The delivered ID still lets the caller wait when the peer holds the ask
+# but the caller could not save its own copy.
 chmod 000 "$PEER_A/tmp/lane-mail/overseer/to-overseer.jsonl"
 lm peer ask --repo peer_b --file "$(text q 'Recorded nowhere?')"
 UNRECORDED="$RC=${OUT%%=*}"
+UNRECORDED_ID="${OUT#id=}"
 chmod 644 "$PEER_A/tmp/lane-mail/overseer/to-overseer.jsonl"
 assert_eq "$UNRECORDED" "2=id" "a peer ask whose own record fails still prints the id the peer now holds"
-assert_eq "$(jq -rs 'map(.text) | last' < "$PEER_B/tmp/lane-mail/overseer/to-lane.jsonl")" \
-  "Recorded nowhere?" "and the peer holds the ask that record was for"
+assert_eq "$(jq -rs 'last | [.id, .kind, .text] | join(" ")' < "$PEER_B/tmp/lane-mail/overseer/to-lane.jsonl")" \
+  "$UNRECORDED_ID ask Recorded nowhere?" "the peer holds the delivered ask under that ID"
+clock_lm wait --item overseer --id "$UNRECORDED_ID" --timeout 1 --interval 1
+assert_eq "$RC=$ERR=$OUT=$SLEPT" "124=lane-mail: timeout=$UNRECORDED_ID==1" \
+  "the overseer polls for a reply to the delivered ask that could not be recorded locally"
 
 # The repository name is the identity every peer message carries, and TOML
 # spells a string two ways. A value in neither spelling falls through to the
