@@ -6,11 +6,12 @@
 use std::path::{Path, PathBuf};
 
 use agent_runtime::clock::SystemClock;
-use agent_runtime::effects::{Server, fleet_view, overseer_socket};
+use agent_runtime::effects::{Server, fleet_view, overseer_socket, server_home};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
 use agent_runtime::record::Locking;
 
+use super::grants::{check_wrapper, worker_writes};
 use super::refused;
 use crate::error::Result;
 use crate::ops;
@@ -192,8 +193,28 @@ pub(crate) fn check_local_registration(settings: &Settings, lane: &Lane) -> Resu
     Ok(())
 }
 
+/// What the build of a protected lane would refuse, judged before a probe
+/// runs the wrapper and before a relaunch closes the old lane: a wrapper the
+/// lane can write, and a link of its Codex home outside its grants.
+pub(crate) fn check_launch(settings: &Settings, launch: &ops::LaunchLane) -> Result<()> {
+    let closed = settings.lane_network.get()?.is_some();
+    // Without one, only a Copilot lane starts, and its own search judges that.
+    if crate::ready::on_path(agent_runtime::confine::WRAPPER).is_some() {
+        check_wrapper(closed, &worker_writes(settings, launch)?)?;
+    }
+    if Harness::parse(&launch.harness) != Some(Harness::Codex) {
+        return Ok(());
+    }
+    let seats = super::linked_seats(settings, Some(launch))?;
+    let link = seats.iter().find_map(|seat| seat.blocked.first());
+    link.map_or(Ok(()), |link| Err(link.refusal(None)))
+}
+
 /// Resolve the tmux server and session before sending the close. The close
 /// can reach that socket and the launch carries the preflight identity.
+/// `launch` names no account where the server gives its lane a Codex home of
+/// its own, which admission did not read: a link that home's build would
+/// refuse refuses here, with the lane still running.
 #[allow(
     clippy::disallowed_methods,
     reason = "a relaunch has no launch intent before its close, so it asks the engine run's fleet server, the very resolve its launch's operation handle asks"
@@ -202,6 +223,7 @@ pub fn launch_server(
     settings: &Settings,
     path: &Path,
     item: &str,
+    launch: &ops::Request,
     locking: Locking,
 ) -> Result<Server> {
     let env = Env::system()?;
@@ -210,7 +232,7 @@ pub fn launch_server(
     let lane = fleet.lanes.iter().find(|lane| lane.item == item);
     let route = tmux_launch_route(path, lane, &fleet.intents, &fleet.fleet_log)?;
     let session = super::fleet_tmux_session(path)?;
-    let (server, _) = match super::local_launch_endpoint(
+    let (server, session) = match super::local_launch_endpoint(
         &run,
         route,
         fleet.overseer.as_ref(),
@@ -232,5 +254,15 @@ pub fn launch_server(
         }
         None => run.engine.fleet_server(None, session.as_deref())?,
     };
+    if let ops::Request::LaunchLane(launch) = launch
+        && cfg!(target_os = "linux")
+        && launch.account.is_none()
+        && Harness::parse(&launch.harness) == Some(Harness::Codex)
+        && let Some(home) = server_home(&server, &session, Harness::Codex)?
+    {
+        let mut served = launch.clone();
+        served.account = Some(home.display().to_string());
+        check_launch(settings, &served)?;
+    }
     Ok(server)
 }

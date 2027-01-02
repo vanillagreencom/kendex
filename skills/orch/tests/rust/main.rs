@@ -285,24 +285,17 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
     );
     let named: Vec<&String> = lines
         .iter()
-        .filter(|line| line.starts_with("confinement=off harness=codex"))
+        .filter(|line| line.contains(" harness=codex cause=linked-seat "))
         .collect();
     assert!(
         !named
             .iter()
             .any(|line| line.contains(&format!("seat={}", plain.display()))),
-        "stow-style seat gave confinement=off cause=linked-seat: {lines:?}"
+        "stow-style seat gave cause=linked-seat: {lines:?}"
     );
-    assert_eq!(
-        named,
-        [&format!(
-            "confinement=off harness=codex cause=linked-seat seat={} link={} target={}",
-            linked.display(),
-            linked.join("sessions").display(),
-            shared.join("sessions").display()
-        )],
-        "{lines:?}"
-    );
+    assert_eq!(named.len(), 1, "{lines:?}");
+    let (sessions, target) = (linked.join("sessions"), shared.join("sessions"));
+    assert_linked_seat(named[0], &linked, &sessions, &target);
     assert!(
         lines.contains(&format!(
             "confinement=on harness=codex seat={}",
@@ -336,10 +329,26 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
     }
 }
 
+/// The line of a Codex seat whose start refuses over `link`, with the
+/// refusal's own path and repair.
+#[cfg(target_os = "linux")]
+fn assert_linked_seat(line: &str, seat: &Path, link: &Path, target: &Path) {
+    let fields = format!(
+        "confinement=refused harness=codex cause=linked-seat seat={} target={} path={} fix=",
+        seat.display(),
+        target.display(),
+        link.display()
+    );
+    assert!(
+        line.len() > fields.len() && line.starts_with(&fields),
+        "{line}"
+    );
+}
+
 /// Each harness whose start this computer's own setting would refuse reads
 /// `refused` with the refusal's fields, before any start; an unknown word
 /// refuses too and leaves the report whole. The closed network speaks first
-/// where both stand.
+/// where both stand. A linked Codex seat reads `refused` under every value.
 #[test]
 #[cfg(target_os = "linux")]
 fn ready_names_each_start_the_user_s_setting_refuses() {
@@ -355,12 +364,6 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
     let config = root.join("config");
     let settings = config.join("kendex/user-settings");
     fs::create_dir_all(&settings).unwrap();
-    let link = format!(
-        " seat={} link={} target={}",
-        seat.display(),
-        seat.join("sessions").display(),
-        shared.display()
-    );
     let path = {
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -370,19 +373,13 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
     };
     let set = |fix: &str| Some((KEY, fix.to_owned()));
     let word = "set-refuse-or-unset-it value=on";
-    for (value, network, copilot, codex) in [
-        ("", "", None, None),
-        (
-            "refuse",
-            "",
-            set("update-copilot-cli"),
-            set("move-the-linked-files-into-the-codex-home"),
-        ),
-        ("on", "", set(word), set(word)),
+    for (value, network, copilot) in [
+        ("", "", None),
+        ("refuse", "", set("update-copilot-cli")),
+        ("on", "", set(word)),
         (
             "refuse",
             "closed",
-            Some(("ORCH_LANE_NETWORK", "unset-ORCH_LANE_NETWORK".to_owned())),
             Some(("ORCH_LANE_NETWORK", "unset-ORCH_LANE_NETWORK".to_owned())),
         ),
     ] {
@@ -401,21 +398,17 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
                 ("ORCH_LANE_NETWORK", network.as_ref()),
             ],
         );
-        let line = |harness: &str, cause: &str, refused: &Option<(&str, String)>, more: &str| {
-            let (state, off) = match refused {
-                Some((setting, fix)) => ("refused", format!(" setting={setting} fix={fix}")),
-                None => ("off", String::new()),
-            };
-            format!("confinement={state} harness={harness} cause={cause}{off}{more}")
+        let (state, off) = match &copilot {
+            Some((setting, fix)) => ("refused", format!(" setting={setting} fix={fix}")),
+            None => ("off", String::new()),
         };
+        assert_eq!(lines.len(), 3, "{value} {network}: {lines:?}");
         assert_eq!(
-            lines[1..],
-            [
-                line("copilot", "token-on-session-bus", &copilot, ""),
-                line("codex", "linked-seat", &codex, &link),
-            ],
-            "{value} {network}: {lines:?}"
+            lines[1],
+            format!("confinement={state} harness=copilot cause=token-on-session-bus{off}"),
+            "{value} {network}"
         );
+        assert_linked_seat(&lines[2], &seat, &seat.join("sessions"), &shared);
     }
 }
 
@@ -972,6 +965,269 @@ for line in sys.stdin:
     print("end", flush=True)
 "#;
 
+/// The binary where the kernel limit of `kind` namespaces reads 0: a user
+/// namespace has limits of its own. The wrapper the rows need makes it.
+#[cfg(target_os = "linux")]
+fn without_namespaces(kind: &str) -> std::process::Command {
+    let inner = support::isolated();
+    let mut outer = support::program("bwrap");
+    outer
+        .args(
+            "--unshare-user --uid 0 --gid 0 --cap-add ALL --dev-bind / / -- /bin/sh -c".split(' '),
+        )
+        .arg("echo 0 > /proc/sys/user/max_$0_namespaces && exec \"$@\"")
+        .arg(kind)
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    for (name, value) in inner.get_envs() {
+        if let Some(value) = value {
+            outer.env(name, value);
+        }
+    }
+    outer
+}
+
+/// What `task-launch`, started by `run`, answers under `path` for a task of `harness` on the
+/// account `root/seat`, working in `root/work`, with its own folders in
+/// `root/private`.
+#[cfg(target_os = "linux")]
+fn ask_task(
+    mut run: std::process::Command,
+    root: &Path,
+    private: &str,
+    path: &str,
+    network: &str,
+    (harness, seat): (&str, &str),
+    browser: bool,
+) -> serde_json::Value {
+    let private = root.join(private);
+    let _ = fs::remove_dir_all(&private);
+    fs::create_dir_all(private.join("own")).unwrap();
+    let request = private.join("request.json");
+    let asked = serde_json::json!({
+        "harness": harness, "account": root.join(seat), "model": null,
+        "cwd": root.join("work"), "private": private, "own": private.join("own"),
+        "records": root.join("records"), "skills": root.join("skills"),
+        "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
+        "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
+    });
+    fs::write(&request, asked.to_string()).unwrap();
+    let out = run
+        .arg("task-launch")
+        .arg(&request)
+        .current_dir(root.join("work"))
+        .env("PATH", path)
+        .env("HOME", root.join("home"))
+        .env("AGENT_RUNTIME_ACCOUNT_DIRS", root.join(seat))
+        .env("ORCH_LANE_NETWORK", network)
+        .output()
+        .unwrap();
+    let reply: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", support::stderr(&out)));
+    reply["result"].clone()
+}
+
+/// A task starts unprotected only where the end of a trial proves a fact of
+/// this computer. Every other end refuses in one line that says to start
+/// again, the trial's own time limit among them.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
+    let (_dir, root) = lane_root();
+    for name in ["home", "work", "scratch", "view"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    // An interpreter that no start shows.
+    std::os::unix::fs::symlink("/bin/sh", root.join("view/sh")).unwrap();
+    // The computer's programs that the start and the rows run, and no others:
+    // each link in a folder of PATH adds arguments to the wrapper's command.
+    let (rest, wrapper_bin) = (root.join("rest"), root.join("wrapper"));
+    for (bin, name) in [(&rest, "git"), (&rest, "sleep"), (&wrapper_bin, "bwrap")] {
+        fs::create_dir_all(bin).unwrap();
+        let program = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_file())
+            .unwrap_or_else(|| panic!("no {name} on PATH"));
+        std::os::unix::fs::symlink(program, bin.join(name)).unwrap();
+    }
+    let codex = "#!/bin/sh\necho 'codex-cli 1.0.0'\n";
+    let bwrap = |said: &str| format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n");
+    let late = |said: &str| {
+        format!(
+            "#!/bin/sh\nfor word; do\n  [ \"$word\" != --unshare-net ] || {{ echo '{said}' >&2; exit 1; }}\ndone\n"
+        )
+    };
+    let full = "bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)";
+    let kernel = "bwrap: Creating new namespace failed, likely because the kernel does not support user namespaces.  bwrap must be installed setuid on such systems.";
+    let hidden = format!(
+        "#!{}\necho 'codex-cli 1.0.0'\n",
+        root.join("view/sh").display()
+    );
+    // Each trial: the program, its text, what the refusal keeps of it, or the
+    // cause an unprotected start carries.
+    let wrapper = "confinement-unavailable";
+    let program = "harness-binary-unavailable-in-view";
+    let help = "copilot-capability-unread";
+    let rows: [(&str, String, &str, Option<&str>); 33] = [
+        ("bwrap", bwrap("bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces."), wrapper, None),
+        ("bwrap", bwrap(kernel), wrapper, None),
+        ("bwrap", bwrap("bwrap: Unknown option --fixture"), wrapper, None),
+        ("bwrap", bwrap("bwrap: setting up uid map: Operation not permitted"), wrapper, None),
+        ("bwrap", bwrap("bwrap: setting up uid map: Permission denied"), wrapper, None),
+        ("bwrap", bwrap("bwrap: Creating new namespace failed: Function not implemented"), wrapper, None),
+        // A limit at 0: the wrapper's trial needs the first, the program's the second.
+        ("user", codex.to_owned(), wrapper, None),
+        ("net", codex.to_owned(), program, None),
+        // The limits of this computer are not 0, so these pass with the load.
+        ("bwrap", bwrap(full), wrapper, Some("(ENOSPC)")),
+        ("bwrap", bwrap("bwrap: unshare user ns: No space left on device"), wrapper, Some("No space left on device")),
+        ("bwrap", bwrap("bwrap: Creating new namespace failed: Resource temporarily unavailable"), wrapper, Some("Resource temporarily unavailable")),
+        ("bwrap", bwrap("fixture: Permission denied"), wrapper, Some("fixture: Permission denied")),
+        ("bwrap", "#!/bin/sh\nkill -9 $$\n".to_owned(), wrapper, Some("cause=userns-off")),
+        ("bwrap", "#!/absent\n".to_owned(), wrapper, Some("confinement-trial")),
+        ("bwrap", "#!/bin/sh\nexec sleep 60\n".to_owned(), wrapper, Some("no answer within")),
+        ("codex", hidden, program, None),
+        // The wrapper stands and fails in the program's trial alone.
+        ("bwrap", late(full), program, Some("(ENOSPC)")),
+        ("bwrap", late("bwrap: fixture: Permission denied"), program, Some("fixture: Permission denied")),
+        ("codex", "#!/bin/sh\nexit 3\n".to_owned(), program, Some("exit status: 3")),
+        // Its own last words are no answer.
+        ("codex", "#!/bin/sh\necho 'fixture: No such file or directory' >&2\nexec sleep 60 >/dev/null 2>&1\n".to_owned(), program, Some("no answer within")),
+        ("mise", "#!/bin/sh\necho 'fixture: No such file or directory' >&2\nexit 1\n".to_owned(), program, Some("fixture: No such file")),
+        ("claude", "#!/bin/sh\necho fixture\n".to_owned(), "claude-project-version", Some("version=fixture")),
+        ("copilot", "#!/bin/sh\n[ \"$1\" = --version ] || exit 4\n".to_owned(), help, Some("exit-4")),
+        ("copilot", "#!/bin/sh\n[ \"$1\" = --version ] || exec sleep 60\n".to_owned(), help, Some("program=")),
+        // A first program that failed, and a second one behind it on PATH.
+        ("claude+", "#!/bin/sh\nexit 3\n".to_owned(), "claude-project-version", Some("version=1.0.0")),
+        ("copilot+", "#!/bin/sh\nexit 3\n".to_owned(), help, Some("path=")),
+        ("codex+", "#!/bin/sh\nexit 3\n".to_owned(), "", None),
+        // No wrapper on PATH, and the place where the task could have had it.
+        ("none", codex.to_owned(), wrapper, None),
+        ("standing", codex.to_owned(), wrapper, Some("/bwrap ")),
+        ("gone", codex.to_owned(), wrapper, Some("/bwrap ")),
+        ("link", codex.to_owned(), wrapper, Some("/absent ")),
+        // A folder of PATH in the account, which Codex writes and Claude does not.
+        ("account", codex.to_owned(), wrapper, Some("/bwrap ")),
+        ("claude-account", codex.to_owned(), wrapper, None),
+    ];
+    std::thread::scope(|scope| {
+        for (n, (name, text, cause, refused)) in rows.iter().enumerate() {
+            let (root, codex, rest, wrapper_bin) = (&root, &codex, &rest, &wrapper_bin);
+            scope.spawn(move || {
+                let bin = root.join(format!("bin-{n}"));
+                fs::create_dir(&bin).unwrap();
+                support::write_executable(&bin.join("codex"), codex);
+                let first = name.trim_end_matches(['+']).trim_end_matches("-account");
+                let harness = match first {
+                    "claude" | "copilot" => first,
+                    _ => "codex",
+                };
+                // Starts that share an account prepare it one after another.
+                let seat = format!("seat-{n}");
+                fs::create_dir(root.join(&seat)).unwrap();
+                let sign_in = match harness {
+                    "copilot" => "config.json",
+                    _ => "auth.json",
+                };
+                write(&root.join(&seat), sign_in, "{}");
+                if *name == "mise" {
+                    fs::remove_file(bin.join("codex")).unwrap();
+                    fs::create_dir(bin.join("manager")).unwrap();
+                    support::write_executable(&bin.join("manager/mise"), text);
+                    std::os::unix::fs::symlink("manager/mise", bin.join("codex")).unwrap();
+                } else {
+                    support::write_executable(&bin.join(first), text);
+                }
+                let absent = [
+                    "none",
+                    "standing",
+                    "gone",
+                    "link",
+                    "account",
+                    "claude-account",
+                ]
+                .contains(name);
+                let mut behind = root.join(format!("behind-{n}"));
+                match *name {
+                    "standing" | "gone" => behind = root.join(format!("work/tools-{n}")),
+                    "account" | "claude-account" => behind = root.join(&seat).join("guard"),
+                    "link" => {
+                        let target = root.join("work/absent");
+                        std::os::unix::fs::symlink(target, bin.join("bwrap")).unwrap();
+                    }
+                    _ => {}
+                }
+                if *name != "gone" {
+                    fs::create_dir(&behind).unwrap();
+                }
+                if name.ends_with('+') {
+                    let second = match first {
+                        "claude" => "#!/bin/sh\necho '1.0.0 (Claude Code)'\n",
+                        "copilot" => "#!/bin/sh\necho 'copilot 1.0.124'\n",
+                        _ => codex,
+                    };
+                    support::write_executable(&behind.join(first), second);
+                }
+                let mut folders = vec![&bin, &behind, rest];
+                if !absent {
+                    folders.push(wrapper_bin);
+                }
+                let path = std::env::join_paths(folders).unwrap();
+                let path = path.to_str().unwrap();
+                let run = match *name {
+                    "user" | "net" => without_namespaces(name),
+                    _ => support::isolated(),
+                };
+                let answer = ask_task(
+                    run,
+                    root,
+                    &format!("private-{n}"),
+                    path,
+                    "",
+                    (harness, &seat),
+                    false,
+                );
+                if *name == "codex+" {
+                    assert_eq!(answer["confinement"]["state"], "confined", "{answer}");
+                    assert_eq!(answer["program"], serde_json::json!(behind.join("codex")));
+                    return;
+                }
+                let Some(kept) = refused else {
+                    assert_eq!(
+                        answer["confinement"]["state"], "unconfined",
+                        "{text}: {answer}"
+                    );
+                    assert_eq!(answer["confinement"]["cause"], *cause, "{text}: {answer}");
+                    return;
+                };
+                assert_eq!(
+                    answer["refused"]["key"], "grant-project-input",
+                    "{text}: {answer}"
+                );
+                let detail = answer["refused"]["detail"].as_str().unwrap();
+                let fix = if absent {
+                    "fix=keep it outside"
+                } else {
+                    "fix=launch again"
+                };
+                for field in [&format!("grant-cause={cause} "), *kept, fix] {
+                    assert!(detail.contains(field), "{field}: {answer}");
+                }
+                if *name != "bwrap" && *name != "claude" {
+                    let place = match *name {
+                        "mise" => bin.join("codex"),
+                        "standing" | "gone" | "account" => behind.join("bwrap"),
+                        "link" => root.join("work/absent"),
+                        _ => bin.join(first),
+                    };
+                    let place = format!("path={} ", place.display());
+                    assert!(detail.contains(&place), "{place}: {answer}");
+                }
+            });
+        }
+    });
+}
+
 /// A Jarvis task takes the closed network the user's settings ask for, and
 /// one that drives a browser keeps the computer's network. Where the network
 /// cannot be made, or the task could not have it, the request is refused as
@@ -991,7 +1247,9 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
             let _ = peer.unwrap().write_all(b"planted");
         }
     });
-    for name in ["bin", "home", "seat", "linked", "work", "scratch", "store"] {
+    for name in [
+        "bin", "home", "seat", "linked", "legacy", "work", "scratch", "store",
+    ] {
         fs::create_dir(root.join(name)).unwrap();
     }
     std::os::unix::fs::symlink(root.join("store"), root.join("linked/sessions")).unwrap();
@@ -1007,40 +1265,30 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
             "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'codex-cli 1.0.0'; exit 0; }}\nexec python3 -I -c '{reach}'\n"
         ),
     );
+    write(&root.join("legacy"), "config.json", "{}");
+    support::write_executable(
+        &root.join("bin/copilot"),
+        "#!/bin/sh\nprintf 'copilot 1.0.124\\n'\n",
+    );
     let bin = root.join("bin");
     let path = support::tool_path(&[&bin]);
-    let ask = |path: &str, network: &str, seat: &str, browser: bool| {
-        let private = root.join("private");
-        let _ = fs::remove_dir_all(&private);
-        fs::create_dir_all(private.join("own")).unwrap();
-        let request = root.join("request.json");
-        let asked = serde_json::json!({
-            "harness": "codex", "account": root.join(seat), "model": null,
-            "cwd": root.join("work"), "private": private, "own": private.join("own"),
-            "records": root.join("records"),
-            "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
-            "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
-        });
-        fs::write(&request, asked.to_string()).unwrap();
-        let out = support::isolated()
-            .arg("task-launch")
-            .arg(&request)
-            .current_dir(root.join("work"))
-            .env("PATH", path)
-            .env("HOME", root.join("home"))
-            .env("AGENT_RUNTIME_ACCOUNT_DIRS", root.join(seat))
-            .env("ORCH_LANE_NETWORK", network)
-            .output()
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|_| panic!("{}", support::stderr(&out)));
-        reply["result"].clone()
+    let ask_harness = |path: &str, network: &str, harness: &str, seat: &str, browser: bool| {
+        ask_task(
+            support::isolated(),
+            &root,
+            "private",
+            path,
+            network,
+            (harness, seat),
+            browser,
+        )
     };
+    let ask = |path, network, seat, browser| ask_harness(path, network, "codex", seat, browser);
     let missing = support::path_without(&root.join("missing"), &["pasta", "codex"]);
     let missing = format!("{}:{missing}", bin.display());
     for (path, network, key) in [
         (&missing, "closed", "confinement-unavailable"),
-        (&path, "open", "setting-invalid"),
+        (&path, "open", "grant-project-input"),
     ] {
         let refused = ask(path, network, "seat", false);
         assert_eq!(refused["refused"]["key"], key, "{refused}");
@@ -1050,10 +1298,27 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
         return;
     }
     let linked = ask(&path, "closed", "linked", false);
-    assert_eq!(
-        linked["refused"]["key"], "lane-network-unconfined",
+    assert_eq!(linked["refused"]["key"], "grant-project-input", "{linked}");
+    let detail = linked["refused"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(root.join("linked/sessions").to_str().unwrap()),
         "{linked}"
     );
+    assert!(detail.contains("fix="), "{linked}");
+    assert!(linked.get("grants").is_none(), "{linked}");
+    let legacy = ask_harness(&path, "closed", "copilot", "legacy", false);
+    assert_eq!(
+        legacy["refused"]["key"], "lane-network-unconfined",
+        "{legacy}"
+    );
+    assert!(
+        legacy["refused"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("token-on-session-bus"),
+        "{legacy}"
+    );
+    assert!(legacy.get("grants").is_none(), "{legacy}");
     for (network, browser, reach) in [
         ("closed", false, "closed"),
         ("closed", true, "planted"),

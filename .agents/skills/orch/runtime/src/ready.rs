@@ -401,17 +401,7 @@ pub(crate) fn admit_launch(
             admit_unconfined(settings, harness, cause)?;
         } else {
             confined = true;
-            // A relaunch closes the old lane before its build judges the
-            // seat, so a seat that would be refused refuses here. Its links
-            // are read only where that refusal stands.
-            if harness == Harness::Codex
-                && let Err(refusal) = admit_unconfined(settings, harness, Cause::LinkedSeat)
-                && crate::effects::linked_seats(settings, Some(request))?
-                    .iter()
-                    .any(|seat| !seat.blocked.is_empty())
-            {
-                return Err(refusal);
-            }
+            crate::effects::relaunch::check_launch(settings, request)?;
         }
     }
     match judge_needs(Duty::Launch, settings, confined, None)?.first() {
@@ -498,7 +488,6 @@ pub fn report(
         if duty == Duty::Launch {
             lines.extend(confinement_lines(settings)?);
             if Host::this() == Host::Linux {
-                let refused = unconfined_line(settings, Harness::Codex, Cause::LinkedSeat)?;
                 // Seat lines describe the configured grants. The launch duty
                 // reports whether the host can run the wrapper.
                 for status in crate::effects::linked_seats(settings, None)? {
@@ -511,10 +500,11 @@ pub fn report(
                     } else {
                         lines.extend(status.blocked.iter().map(|link| {
                             format!(
-                                "{refused} seat={} link={} target={}",
+                                "confinement=refused harness={} cause=linked-seat seat={} target={} {}",
+                                Harness::Codex.name(),
                                 status.seat.display(),
-                                link.path.display(),
-                                link.target.display()
+                                link.target.display(),
+                                words(link.refusal(None).fields())
                             )
                         }));
                         lines.extend(status.sqlite_refusals.iter().map(|(link, cause)| {
@@ -663,14 +653,17 @@ pub(crate) fn copilot_launch(
     settings: &Settings,
     launch: Option<&crate::ops::LaunchLane>,
 ) -> Result<CopilotLaunch> {
+    if let Some(launch) = launch.filter(|_| cfg!(target_os = "linux")) {
+        let (program, unconfined) = crate::effects::copilot_program(settings, launch)?;
+        let read = Operation::copilot_launch(Some(&program))?;
+        return match unconfined {
+            Some(refusal) if read.confinement() != Answer::Confined => Err(refusal),
+            _ => Ok(read),
+        };
+    }
     let binaries = settings.engine.harness_binaries.get()?;
-    let program = match (binaries.get(&Harness::Copilot), launch) {
-        (None, Some(launch)) if cfg!(target_os = "linux") && on_path(WRAPPER).is_some() => {
-            Some(crate::effects::copilot_program(settings, launch)?)
-        }
-        (program, _) => program.cloned(),
-    };
-    Ok(Operation::copilot_launch(program.as_deref())?)
+    let program = binaries.get(&Harness::Copilot);
+    Ok(Operation::copilot_launch(program.map(PathBuf::as_path))?)
 }
 
 /// The file `name` resolves to on this process's search path, a regular

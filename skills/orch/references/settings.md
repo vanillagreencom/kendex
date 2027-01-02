@@ -257,16 +257,25 @@ The keys' rules, in the table's order:
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 - `AGENT_RUNTIME_HARNESS_BINARIES`: a confined launch runs `--version` before opening a pane, with the worker's tool inputs, explicit read grants and an empty temporary home. Without an explicit program it tries the launcher's `PATH` in order. For a mise link it asks `mise which` from the user's home first. If every candidate fails, the refusal lists the paths and their errors. Set the installed program's absolute path if the launcher needs a different program or one that a login shell alone can find.
 
-A local lane on Linux runs confined, with two exceptions:
+A local lane on Linux runs confined, with one exception:
 
-- To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`.
-- A Codex lane runs unconfined, named `linked-seat`, where its home holds a link leading outside its grants.
+- To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`. If support is missing and an earlier Copilot program on `PATH` failed its own check, launch refuses with that name and the `path` of the earlier program. It also refuses with that name and a `path` where the lane can write the program, a link that leads to it or a folder on `PATH`.
+
+A launch refuses with `confinement-unavailable` and a `path` where the lane can write the `bwrap` or `pasta` program it would run. Without `bwrap`, a Copilot launch also refuses so where the lane can write a place on `PATH` that could have held it.
+
+A Codex launch on Linux refuses with `linked-seat` where its home holds a link leading outside the launch's grants:
+
+- The refusal names the link and the repair. It stands whatever `AGENT_RUNTIME_UNCONFINED_START` says.
+- A launch that names no account is judged on the caller's own `~/.codex`, even where `CODEX_HOME` names another folder. If the terminal server gives the lane another Codex home, the launch checks that home too, before the window opens.
+- A relaunch checks both homes before it closes the existing lane.
 
 A confined Codex lane in a linked worktree receives read-only access to `.codex/hooks.json` only when Git confirms that the main checkout owns the common directory. The grant covers only that file. An absent file is normal. If `.codex` is not a directory or `hooks.json` is not a regular file, including symlinks, the launch observation names the skipped path in `codex_project_hooks_skipped`.
 
-With `ORCH_LANE_NETWORK=closed`, both exceptions refuse the launch. So does `AGENT_RUNTIME_UNCONFINED_START = "refuse"` in the user's own settings: [agent-runtime README § Refuse unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). Where both are set, the closed network refuses first.
+A lane whose checkout is the controller's own reads `.agents/skills` there and cannot change it. Git cannot update that folder in such a lane. Make that change in a linked worktree.
 
-The launch record and `orch-runtime ready` name each exception. `confinement=off` means the launch goes on without the wrapper. `confinement=refused` means it is refused, and the line gives the setting and the repair. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
+With `ORCH_LANE_NETWORK=closed`, the Copilot exception refuses the launch. So does `AGENT_RUNTIME_UNCONFINED_START = "refuse"` in the user's own settings: [agent-runtime README § Refuse unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). Where both are set, the closed network refuses first.
+
+The launch record and `orch-runtime ready` name the exception. `confinement=off` means the launch goes on without the wrapper. `confinement=refused` means it is refused. A line for a setting or for `linked-seat` gives its repair as `fix=`. A line for a linked SQLite database gives the link, its target and the cause. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
 
 ### Closed network
 

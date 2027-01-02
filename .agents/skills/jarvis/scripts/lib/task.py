@@ -44,8 +44,12 @@ TASK_ERRORS = (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired
 
 
 def report_failure(error, identifier=None):
-    print("jarvis-task: refused=" + (error.reason if isinstance(error, Refusal) else type(error).__name__)
-          + (" id=" + identifier if identifier else ""), file=sys.stderr)
+    reason = error.reason if isinstance(error, Refusal) else type(error).__name__
+    line = "jarvis-task: refused=" + reason + (" id=" + identifier if identifier else "")
+    if reason == "grant-project-input":
+        print(line + " " + " ".join(error.detail.splitlines()), file=sys.stderr)
+        return
+    print(line, file=sys.stderr)
     if isinstance(error, Refusal) and error.detail:
         print(error.detail, file=sys.stderr)
 
@@ -528,33 +532,64 @@ class Task(Session):
         # A task whose launch names no folder only reads the home it starts in.
         work = [record["cwd"]]
         request = self.private / "request.json"
+        writable = [str(result.parent), *(work if args.cwd else [])]
         request.write_text(json.dumps({
             "harness": chosen["harness"], "account": record["account"], "model": chosen["model"] or None,
             "cwd": record["cwd"], "private": str(self.private), "own": str(self.own),
             "records": str(self.path.parents[2]),
             "scratch": record["scratch"], "session_id": record["id"],
-            "writable": [str(result.parent), *(work if args.cwd else [])], "added": added,
+            "writable": writable, "added": added, "skills": str(SKILLS),
             # The brief names this package's own command, and its record.
             "readable": [*work, record["task_file"], *record["inputs"], str(SKILLS), str(self.path)],
             "terminal": terminal["server"] if terminal["host"] == "tmux" else None,
             "desktop": args.desktop or args.browser, "browser": args.browser}))
         detail = ""
         try:
-            # Half of what remains, so a question that hangs leaves the
-            # launch the time to start without its answer.
             answer = self.run([str(ORCH_RUNTIME), "task-launch", str(request)], check=False, env=dict(os.environ),
                               timeout=(self.deadline - time.monotonic()) / 2)
             detail = answer.stderr.strip()
-            view = json.loads(answer.stdout.splitlines()[-1])["result"]
+            packet = json.loads(answer.stdout.splitlines()[-1])
+            if isinstance(packet, dict) and isinstance(refused := packet.get("refusal"), dict):
+                # Orch's own fields and repair, without a setting's value.
+                fields = {name: value for name, value in refused.get("fields", []) if name != "value"}
+                fix = fields.pop("fix", "correct " + fields.get("key", "the input") + " and launch the task again")
+                raise Refusal("grant-project-input", " ".join(
+                    name + "=" + str(value) for name, value in
+                    {**fields, "grant-cause": refused.get("key", "grants-unread"), "fix": fix}.items()))
+            view = packet["result"]
             if "refused" in view:
                 # A person named that folder, or closed the network.
                 raise Refusal(view["refused"]["key"], view["refused"]["detail"])
-            view["confinement"]["state"]
+            state = view["confinement"]["state"]
+            if state != "confined" and (state != "unconfined" or not view["confinement"].get("cause")):
+                raise ValueError("unreadable task confinement")
         except (OSError, subprocess.TimeoutExpired, LookupError, TypeError, ValueError) as unread:
             if b"setup-building" in (getattr(unread, "stderr", None) or b""):
                 # The build outlives this call, and the next launch finds it.
                 raise Refusal("orch-building", "fix=launch the task again once orch is built") from unread
-            detail = detail or type(unread).__name__
+            if not any(line.startswith("orch-runtime: setup-required ") for line in detail.splitlines()):
+                cause = ("no answer in %d seconds" % unread.timeout if isinstance(unread, subprocess.TimeoutExpired)
+                         else detail.rsplit("\n", 1)[-1] or str(unread) or type(unread).__name__)
+                raise Refusal("grant-project-input", f"grant-cause=grants-unread cause={cause} "
+                              "fix=repair what the cause names and launch the task again") from unread
+            # Each other end of the download can pass with the next launch.
+            fetch = re.search(r"^orch-runtime-fetch: fetch-unavailable cause=(\S+)(?: tool=(\S+))?", detail, re.M)
+            if not fetch or fetch[1] not in ("tool-missing", "platform-unsupported", "no-published-artifact"):
+                raise Refusal("grant-project-input", f"grant-cause=grants-unread cause={fetch[1] if fetch else 'unread'} "
+                              "fix=orch's program is not there yet: launch the task again, "
+                              "and run orch's setup if it fails again") from unread
+            # An unbuilt orch tells of this computer only where no task can
+            # write the packages it builds from or a place for its tools. Claude and Copilot write none in their account.
+            tools = [Path(entry, fetch[2] or "gh") for entry in os.get_exec_path()]
+            packages = [SKILLS, *(entry.resolve() for entry in SKILLS.iterdir()),
+                        *(path for tool in tools for path in (tool.absolute(), tool.resolve()))]
+            account = [record["account"]] if chosen["harness"] in ("codex", "pi") else []
+            for folder in map(Path, (*writable, *added, record["scratch"], self.own, *account)):
+                folder = folder.resolve()
+                if place := next((place for place in packages
+                                  if folder in (place, *place.parents) or place in folder.parents), None):
+                    raise Refusal("grant-project-input", f"path={place} grant-cause=grants-unread "
+                                  "fix=run orch's setup in the home's own session") from unread
             if not args.browser:
                 # Orch alone makes the closed network, so only its answer
                 # starts a task where that network is set.
