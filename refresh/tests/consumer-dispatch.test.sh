@@ -510,6 +510,20 @@ def check_sender():
               message=f"consumer={public} outcome={'sent' if expected else 'skipped'} reason={reason}", **urgent_skill)
     ok("catalog spellings and nested installs")
 
+    # Nested templates and component manifests can be present without installs.
+    recordless = ["templates/kendex.toml", "component/kendex.toml"]
+    trees = {private_repo: [root_lock, *recordless], public_repo: ["kendex.toml", *recordless]}
+    locks = installs(lock(sk(b)), None)
+    status, posts, _, _, lines = run(a, b, locks=locks, trees=trees, **urgent_skill)
+    audit_status, audit_posts, _, _, audit = run(a, b, locks=locks, trees=trees, local=True)
+    private_audit = next(line for line in audit if line.startswith(f"{owner}/{private_repo}: "))
+    assert (status, posts, private_audit) == (0, [public_repo], f"{owner}/{private_repo}: no old packages"), (posts, private_audit)
+    assert f"consumer-dispatch: consumer={private} outcome=skipped reason=no-update-due" in lines
+    assert any(f"consumer={public} outcome=sent reason=lock-scope-unreadable" in line for line in lines)
+    assert not audit_status and not audit_posts
+    assert f"{public}: unread install record ({root_lock!r})" in audit
+    ok("recordless nested manifests neither dispatch nor make the local audit unread")
+
     config = '[agent-frontmatter.claude]\nruntime = { pane = false }\n'
     config_base = revision(a, {"kendex.toml": config}, "10T06", "fix(KEN-1003): config base")
     runtime_lock = lock(ag("runtime", config_base))
@@ -656,10 +670,12 @@ def check_sender():
         ("disabled", root_lock): lock(("skill", "foreign-only", retirement_base, f"{owner}/another")),
         (outside_repo, root_lock): lock(old_hook),
     }
-    audit_trees = {private_repo: [root_lock, nested_lock], public_repo: [root_lock, "nested/kendex.toml"], "kendex": []}
+    audit_trees = {private_repo: [root_lock, nested_lock], public_repo: [root_lock, nested_lock], "kendex": []}
     summary = fixture / ".git" / "step-summary"
     audit_options = dict(locks=audit_locks, trees=audit_trees, summary=summary, **urgent_skill)
-    log, _, _ = check(retirement_base, retired, both, **audit_options)
+    log, _, lines = check(retirement_base, retired, both, **audit_options)
+    assert any(f"consumer={public} outcome=sent reason=lock-command-failed" in line for line in lines)
+    assert not any(nested_lock in line for line in lines)
     public_report = summary.read_text()
     assert "<code>agent/engineer</code> · Public repositories none · Private repositories 1" in public_report
     assert (f"<code>skill/old-fixture</code> · Public repositories <code>{public}"
@@ -698,10 +714,10 @@ def check_sender():
         "agent/engineer", "hook/cloud-git-hooks", "output-style/old-fixture", "skill/old-fixture", "skill/private-forged",
         "skill/private-unpublished",
     ]
-    assert by_repo[public].split(", ") == ["skill/old-fixture", "unread install record"]
+    assert by_repo[public].split(", ") == ["skill/old-fixture", f"unread install record ({nested_lock!r})"]
     assert by_repo[f"{owner}/{outside_repo}"] == by_repo[f"{owner}/absent"] == "hook/cloud-git-hooks"
     assert by_repo[repository] == by_repo[f"{owner}/disabled"] == "no official packages"
-    assert by_repo[f"{owner}/{unread_repo}"] == "unread install record"
+    assert by_repo[f"{owner}/{unread_repo}"] == f"unread install record ({root_lock!r})"
     assert log[0] == f"orgs/{owner}/repos?type=all&per_page=100"
     ok("local audit names every visible active repository and reports old, missing, and unread installs")
 
