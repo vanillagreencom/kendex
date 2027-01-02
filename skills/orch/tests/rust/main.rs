@@ -621,6 +621,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             gh_token: None,
             copilot_token: None,
             unconfined: None,
+            launcher: None,
             file: root.join("grants.json"),
         };
         let intent = serde_json::from_value(serde_json::json!({
@@ -741,6 +742,7 @@ fn closed_lane(
         gh_token: None,
         copilot_token: None,
         unconfined: None,
+        launcher: None,
         file: root.join("grants.json"),
     };
     let mut words = program.into_iter();
@@ -1009,7 +1011,8 @@ fn ask_task(
         "cwd": root.join("work"), "private": private, "own": private.join("own"),
         "records": root.join("records"), "skills": root.join("skills"),
         "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
-        "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
+        "added": [], "readable": [], "named": [], "terminal": null, "desktop": browser,
+        "browser": browser,
     });
     fs::write(&request, asked.to_string()).unwrap();
     let out = run

@@ -2369,6 +2369,7 @@ cat > /dev/null
             gh_token: Some(token),
             copilot_token: None,
             unconfined: None,
+            launcher: None,
             file: file.clone(),
         });
         let line = build(&i).unwrap().shell_line();

@@ -2039,7 +2039,7 @@ class ProtectedTaskContract(TaskContract):
         plan.write_text(json.dumps({
             "read": list(map(str, read)), "write": list(map(str, write)), "terminal": self.env.get("HC_SOCKET", self.terminal["server"]),
             "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit),
-            "move": list(map(str, move)), "result": str(result), "report": str(report),
+            "move": list(map(str, move)), "result": str(result.resolve()), "report": str(report),
             "claude_view": claude_view, "exit_on_start": exit_on_start,
             "copilot_lock": copilot_lock, "browser": list(map(str, browser)),
             "link": {str(path): str(target) for path, target in link.items()},
@@ -2271,7 +2271,9 @@ class ProtectedTaskContract(TaskContract):
         self.assertEqual((git("-C", str(self.root / "added"), "log", "-1", "--format=%s"), git("config", "fixture.after")),
                          ("After\n", "yes\n"))
 
-    def test_a_task_starts_protected_where_entries_of_a_git_folder_are_links(self):
+    def test_a_link_a_task_left_in_a_git_folder_refuses_the_next_start(self):
+        """Each link is refused by its own path until all of them are gone,
+        and no start reads or makes the place one leads to."""
         repository, plain = self.root / "repository", self.root / "plain"
         for folder in (repository, plain):
             folder.mkdir()
@@ -2283,12 +2285,20 @@ class ProtectedTaskContract(TaskContract):
             path.write_text(".\n")
         links = {repository / ".git/worktrees": checkouts, plain / ".git/hooks": self.outside / "absent",
                  **{plain / ".git" / path.name: path for path in files[1:]}}
-        for link in (links, {}):
-            record, seen = self.protected("codex", "--write", repository, "--write", plain, cwd="", read=files, link=link)
-            self.assertEqual(record["confinement"], {"state": "confined"})
-            self.assertEqual(seen["read"], dict.fromkeys(map(str, files), "FileNotFoundError"))
-            self.assertEqual({path: path.readlink() for path in links}, links)
-            self.call("cleanup", "--id", record["id"])
+        options = ("--write", repository, "--write", plain)
+        record, seen = self.protected("codex", *options, cwd="", read=files, link=links)
+        self.assertEqual(seen["read"], dict.fromkeys(map(str, files), "FileNotFoundError"))
+        self.assertEqual({path: path.readlink() for path in links}, links)
+        self.call("cleanup", "--id", record["id"])
+        left = set(map(str, links))
+        while left:
+            [line] = self.protected("codex", *options, cwd="", success=False).stderr.splitlines()
+            self.assertRegex(line, "grant-cause=(grant-link-changed|grant-git-commondir) ")
+            path = re.search(r" path=(\S+) ", line)[1]
+            left.remove(path)
+            Path(path).unlink()
+        record, _ = self.protected("codex", *options, cwd="")
+        self.assertEqual(record["confinement"], {"state": "confined"})
         self.assertFalse((self.outside / "absent").exists())
 
     def test_no_private_setting_reaches_a_task(self):
@@ -2320,7 +2330,8 @@ class ProtectedTaskContract(TaskContract):
             with self.subTest(cwd=cwd):
                 in_view = hidden[2:] if cwd == self.work else hidden
                 record, seen = self.protected("claude", cwd=cwd, text=in_view, read=(broker / "socket",))
-                self.assertEqual(record["confinement"], {"state": "confined"})
+                # The first start that writes the work folder names its link.
+                self.assertEqual(record["confinement"]["state"], "confined")
                 self.assertEqual(seen["text"], {str(path): "" for path in in_view})
                 self.assertEqual({name for name in (*names, *tokens, "PLAIN_KEY", "PROFILE_KEY") if name in seen["env"]},
                                  {"PLAIN_KEY", "PROFILE_KEY"})
@@ -2581,6 +2592,60 @@ class ProtectedTaskContract(TaskContract):
         account = self.plant("codex", 5, self.root / "second-codex")
         path = account / "state_5.sqlite"
         self.assert_second_start_refused(lambda: path.symlink_to(stored), path, "linked-seat", account)
+
+    def test_a_second_start_is_refused_over_each_path_its_launch_names(self):
+        """A link that stands at a named path of a folder an earlier task
+        wrote is refused by that path, and nothing is made behind it. The
+        owner's own link at a path outside each such folder works. A deeper
+        link whose path goes on through the owner's recorded link, and ends
+        outside, is refused the same way."""
+        note, folder = self.outside / "note.md", self.outside / "folder"
+        note.write_text("fixture\n")
+        folder.mkdir()
+        self.work.joinpath("own").symlink_to(self.outside)
+        self.work.joinpath("deep").mkdir()
+        record, seen = self.protected("codex", read=(note,))
+        self.assertEqual(seen["read"], {str(note): "FileNotFoundError"})
+        self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+        task_file, results = self.task_file, self.results
+
+        def start(option, path, **launch):
+            self.task_file, self.results = task_file, results
+            options = ()
+            if option == "--task-file":
+                self.task_file = path
+            elif option == "--result-file":
+                self.results = path / "new"
+            elif option == "--cwd":
+                launch["cwd"] = path
+            else:
+                options = (option, path)
+            return self.protected("codex", *options, **launch)
+
+        rows = (("--task-file", note), ("--input", note), ("--result-file", folder), ("--cwd", folder), ("--write", folder))
+        named = [(option, self.work / ("named" + option), target) for option, target in rows]
+        named += [(option, self.work / "deep" / ("named" + option), Path("../own") / target.name) for option, target in rows]
+        for option, link, target in named:
+            with self.subTest(option=option, folder=link.parent.name):
+                link.symlink_to(target)
+                windows = self.task_windows()
+                reply = start(option, link, complete=None, success=None)
+                self.assertEqual(reply.returncode, 1, "the second start went on: " + reply.stdout)
+                line = " ".join(reply.stderr.splitlines())
+                self.assertIn("grant-link-changed", line)
+                self.assertIn("path=" + str(link) + " ", line)
+                self.assertRegex(line, r"fix=\S")
+                self.assertEqual(self.task_windows(), windows)
+                self.assertFalse((self.work / "report.json").exists())
+                self.assertEqual(list(folder.iterdir()), [])
+                link.unlink()
+        for option, target in rows:
+            with self.subTest(own=option):
+                link = self.root / ("own" + option)
+                link.symlink_to(target)
+                record, _ = start(option, link)
+                self.assertEqual(record["confinement"]["state"], "confined")
+                self.call("complete", "--id", record["id"], "--outcome", "succeeded")
 
     def task_program(self, name, text=PROTECTED):
         """NAME in a folder the task can write, first on PATH."""
@@ -2933,7 +2998,7 @@ class UnbuiltOrchTaskProtection(unittest.TestCase):
                     with self.assertRaises(task["Refusal"]) as caught:
                         task["Task"].protection(fixture, record, {"harness": harness, "model": None},
                                                 SimpleNamespace(cwd=None, browser=True, desktop=False),
-                                                [str(folder)] if added else [], {"host": "herdr"})
+                                                [str(folder)] if added else [], [], {"host": "herdr"})
                     self.assertEqual(caught.exception.reason, "grant-project-input")
                     self.assertEqual(dict(word.split("=", 1) for word in caught.exception.detail.split()[:2]),
                                      {"path": str(folder / "fixture-tool"), "grant-cause": "grants-unread"})

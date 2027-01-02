@@ -44,8 +44,9 @@ pub enum HomeWrites {
     /// where the session keeps its transcripts, state and logs.
     Folders(&'static [&'static str]),
     /// The harness cannot start in a read-only home, so the home is bound
-    /// writable, and these entries it loads code from stay read-only where
-    /// they stand: a bind over an absent one would make it in the home. An
+    /// writable, and these entries it loads code from stay read-only. An
+    /// absent one is made in its empty form where the harness reads that as
+    /// absent, and is left out where it does not: a bind would make it. An
     /// entry is a path under the home; one below its top level needs its
     /// folder bound in place too, since the kernel moves no mount point and
     /// a folder that is none can be renamed away from its read-only entry.
@@ -138,10 +139,8 @@ impl Harness {
             // `default_policy_path`, rust-v0.172.0). `plugins/` and
             // `skills/` stay writable: Codex writes its plugin cache and
             // install staging and stages `skills/.system` while it runs. A
-            // skill planted there instructs
-            // the next session whether or not an `AGENTS.md` stands, so an
-            // absent one is left unmade; a planted plugin runs only where
-            // the read-only `config.toml` enables it.
+            // skill planted there instructs the next session; a planted
+            // plugin runs only where the read-only `config.toml` enables it.
             Harness::Codex => HomeWrites::Whole(&["hooks.json", "hooks", "AGENTS.md", "rules"]),
             // Pi takes a lock folder beside its top-level files as it starts
             // (`trust.json.lock`), and stops where it cannot. The pi-hooks

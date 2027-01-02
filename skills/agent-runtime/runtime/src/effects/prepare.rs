@@ -18,7 +18,7 @@ use crate::launch::{
     Brief, ClaudeSignIn, Compaction, ContextTier, LaunchCommand, LaunchIntent, Permission,
     QuestionTool,
 };
-use crate::settings::{EngineSettings, LaunchSettings};
+use crate::settings::{EngineSettings, Judged, LaunchSettings};
 use crate::trust;
 
 pub mod gate;
@@ -27,7 +27,7 @@ pub mod gate;
 /// accountless launch inherits where its launch names none (`COPILOT_HOME`
 /// and `PI_CODING_AGENT_DIR` as the opener's settings load read them), and
 /// the setups the pre-window build runs.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Inherited<'a> {
     pub copilot_home: Option<&'a str>,
     pub pi_root: Option<&'a str>,
@@ -35,6 +35,8 @@ pub struct Inherited<'a> {
     /// relative to the launch's directory and run there in order, where the
     /// first stands: that directory's own install. None named builds nothing.
     pub setups: &'a [&'a str],
+    /// The account state, whose records judge a link in the account.
+    pub account_state: &'a Judged<PathBuf>,
 }
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -433,7 +435,17 @@ pub fn launch_home(
         LaunchPurpose::Controller { bypass } => (bypass, false, false),
     };
     let trusted = home
-        .map(|home| prepare_trust(harness, &home, cwd, bypass, lane, copilot_confined))
+        .map(|home| {
+            trust::prepare_launch(
+                harness,
+                &home,
+                cwd,
+                bypass,
+                lane,
+                copilot_confined,
+                Some(inherited.account_state),
+            )
+        })
         .transpose()?;
     let mut named = trusted.as_ref().map(|t| t.home.clone());
     let mut cleared = false;
@@ -465,13 +477,15 @@ pub fn opener_home(
     model: Option<&str>,
     cwd: &Path,
     bypass: bool,
+    account_state: Option<&Judged<PathBuf>>,
 ) -> Result<Option<PathBuf>> {
     if harness.account_var(model) != harness.home_var()
         && !harness.checks_pi_root_key(model.unwrap_or_default())
     {
         return Ok(None);
     }
-    prepare_trust(harness, account, cwd, bypass, false, false).map(|trusted| Some(trusted.home))
+    trust::prepare_launch(harness, account, cwd, bypass, false, false, account_state)
+        .map(|trusted| Some(trusted.home))
 }
 
 /// The shell a confined setup's line runs in, as the pane's does.
@@ -588,23 +602,6 @@ fn wrapper_refusal(command: &LaunchCommand, place: Place) -> Option<String> {
     let stderr = host::stderr_text(&out);
     let line = stderr.lines().rev().find(|l| !l.trim().is_empty());
     Some(line.unwrap_or("").to_owned())
-}
-
-/// The trust record a launch of `harness` under `home` needs for `cwd`,
-/// made before the window opens; its refusal is the launch's.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launch's trust record, written before the window it serves opens, its refusal the launch's own"
-)]
-fn prepare_trust(
-    harness: Harness,
-    home: &Path,
-    cwd: &Path,
-    bypass: bool,
-    lane: bool,
-    copilot_confined: bool,
-) -> Result<trust::Prepared> {
-    trust::prepare_launch(harness, home, cwd, bypass, lane, copilot_confined)
 }
 
 #[cfg(test)]

@@ -65,6 +65,14 @@ def named_path(path, *, folder=False):
     return str(found)
 
 
+def unfollowed(path):
+    """PATH as the caller named it, absolute, with no link followed."""
+    name = os.path.abspath(path)
+    if os.path.realpath(name) != os.path.realpath(path):
+        raise Refusal("path-missing", "path=" + str(path) + " cause=parent-of-a-link")
+    return name
+
+
 def worker_refusal(answer, action):
     if answer.stderr.startswith("lane-host-ssh: worker-mode-disabled "):
         return Refusal("worker-mode-disabled")
@@ -344,13 +352,16 @@ class Task(Session):
             task_file = named_path(args.task_file)
             result = Path(args.result_file).resolve()
             inputs = [named_path(path) for path in args.input]
-            added = [named_path(path, folder=True) for path in args.write]
+            added = [unfollowed(path) for path in args.write if named_path(path, folder=True)]
             try:
                 cwd = str(Path(args.cwd).resolve(strict=True)) if args.cwd else self.home
             except OSError as error:
                 raise Refusal("cwd-unavailable", "resolve cwd " + repr(args.cwd) + ": " + str(error)) from error
             if args.cwd == "" or not Path(cwd).is_dir() or not os.access(cwd, os.X_OK):
                 raise Refusal("cwd-unavailable", cwd)
+            # Orch judges each link on the way from these names to the places used here.
+            named = list(zip(map(unfollowed, [args.task_file, args.result_file, *args.input, *filter(None, [args.cwd])]),
+                             [task_file, str(result), *inputs, cwd]))
             # Results outlive scratch cleanup; the caller selects their home.
             scratch_root = Path(self.home) / "tmp/scratch"
             scratch_root.mkdir(parents=True, exist_ok=True)
@@ -407,7 +418,7 @@ class Task(Session):
                         if "JARVIS_BROWSER_CLASS" in os.environ:
                             env["JARVIS_BROWSER_CLASS"] = os.environ["JARVIS_BROWSER_CLASS"]
                     # Only Linux has the wrapper.
-                    view = (self.protection(record, chosen, args, added, terminal)
+                    view = (self.protection(record, chosen, args, added, named, terminal)
                             if sys.platform == "linux" else {})
                     protected = view.get("confinement", {}).get("state") == "confined"
                     if protected:
@@ -521,14 +532,12 @@ class Task(Session):
                               + " cause=" + type(write_error).__name__, file=sys.stderr)
                 raise
 
-    def protection(self, record, chosen, args, added, terminal):
+    def protection(self, record, chosen, args, added, named, terminal):
         """What the wrapper lets the task reach, as orch answers for the
         paths the launch names, recorded with the cause where this computer
         cannot protect the task."""
-        # Each folder a mount needs stands before the window opens.
         self.own.mkdir(mode=0o700, parents=True)
         result = Path(record["result_path"])
-        result.parent.mkdir(parents=True, exist_ok=True)
         # A task whose launch names no folder only reads the home it starts in.
         work = [record["cwd"]]
         request = self.private / "request.json"
@@ -538,7 +547,7 @@ class Task(Session):
             "cwd": record["cwd"], "private": str(self.private), "own": str(self.own),
             "records": str(self.path.parents[2]),
             "scratch": record["scratch"], "session_id": record["id"],
-            "writable": writable, "added": added, "skills": str(SKILLS),
+            "writable": writable, "added": added, "named": named, "skills": str(SKILLS),
             # The brief names this package's own command, and its record.
             "readable": [*work, record["task_file"], *record["inputs"], str(SKILLS), str(self.path)],
             "terminal": terminal["server"] if terminal["host"] == "tmux" else None,
@@ -606,6 +615,8 @@ class Task(Session):
                     raise Refusal("grants-unread", "ORCH_LANE_NETWORK is set and orch gave no answer"
                                   " for this start: " + detail) from unread
             view = {"confinement": {"state": "unconfined", "cause": "grants-unread", "detail": detail}}
+        # Each folder a mount needs stands before the window opens, and none is made before orch judged its path.
+        result.parent.mkdir(parents=True, exist_ok=True)
         record["confinement"] = view["confinement"]
         self.write(record)
         return view
@@ -721,7 +732,9 @@ class Task(Session):
                     raise Refusal("worker-cancel-pending")
                 return self.finish_worker(record, outcome)
             if record["completion"] is None:
-                if outcome == "succeeded" and not Path(record["result_path"]).is_file():
+                # The task can leave a link there, which leads to another file than its own.
+                result = Path(record["result_path"])
+                if outcome == "succeeded" and not (result.resolve() == result and result.is_file()):
                     raise Refusal("result-missing")
                 if INSIDE:
                     self.report_outcome(outcome)

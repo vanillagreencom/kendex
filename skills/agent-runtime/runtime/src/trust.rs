@@ -40,8 +40,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::confine::{LinkRecords, read_no_follow};
 use crate::error::{Error, Result};
 use crate::harness::Harness;
+use crate::settings::Judged;
 
 /// The Copilot context reader a fleet session loads: the extension the
 /// launch installs into the lane's Copilot home.
@@ -86,7 +88,7 @@ pub struct Prepared {
 /// that exists and cannot be read or parsed, and the write's own failure
 /// otherwise.
 pub fn prepare(harness: Harness, home: &Path, launch_dir: &Path, bypass: bool) -> Result<Prepared> {
-    prepare_launch(harness, home, launch_dir, bypass, false, false)
+    prepare_launch(harness, home, launch_dir, bypass, false, false, None)
 }
 
 pub(crate) fn prepare_launch(
@@ -96,9 +98,10 @@ pub(crate) fn prepare_launch(
     bypass: bool,
     lane: bool,
     copilot_confined: bool,
+    account_state: Option<&Judged<PathBuf>>,
 ) -> Result<Prepared> {
     match harness {
-        Harness::Codex => codex(home, launch_dir),
+        Harness::Codex => codex(home, launch_dir, account_state),
         Harness::Claude => claude(home, launch_dir, bypass),
         Harness::Copilot => {
             let pending = if copilot_confined {
@@ -157,6 +160,9 @@ fn pi(root: &Path, dir: &Path) -> Result<Prepared> {
     })
 }
 
+/// The folder of a Codex account that holds the private launch homes.
+pub const LANE_HOMES: &str = "lane-launch";
+
 /// Where one launch directory's private Codex home sits under the account:
 /// `<account>/lane-launch/<leaf>-<cksum>/home`. The leaf is the launch
 /// directory's basename with every byte outside `A-Za-z0-9._-` made `_`,
@@ -179,7 +185,7 @@ pub fn home_path(account: &Path, launch_dir: &Path) -> PathBuf {
         })
         .collect();
     account
-        .join("lane-launch")
+        .join(LANE_HOMES)
         .join(format!("{leaf}-{}", crate::record::cksum(dir)))
         .join("home")
 }
@@ -200,6 +206,31 @@ pub fn account_of(path: &Path) -> &Path {
         Some(at) => Path::new(OsStr::from_bytes(&bytes[..at])),
         None => path,
     }
+}
+
+/// Where a launched home stands, `None` for an account that does not. The
+/// account's workers write the folders of a private home, so a link there
+/// refuses, and only the account's own path is followed, by `links`.
+pub fn place_of(home: &Path, links: &LinkRecords) -> Result<Option<PathBuf>> {
+    let account = account_of(home);
+    let below = home.ancestors().take_while(|path| *path != account);
+    if let Some(link) = below.filter(|path| path.is_symlink()).last() {
+        return Err(Error::refused(
+            "launch-home-linked",
+            &[
+                ("path", &link.display().to_string()),
+                ("fix", "check where the link leads, then remove it"),
+            ],
+        ));
+    }
+    let place = match std::path::absolute(account) {
+        Ok(name) if name.exists() => Some(links.resolve(&name)?.place),
+        _ => None,
+    };
+    Ok(place.map(|place| match home.strip_prefix(account) {
+        Ok(below) if home != account => place.join(below),
+        _ => place,
+    }))
 }
 
 fn refused(key: &'static str, harness: Harness, path: &Path, cause: Option<&str>) -> Error {
@@ -380,7 +411,11 @@ fn codex_section(dir: &Path) -> String {
     format!("projects.\"{}\"", dir.display())
 }
 
-fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
+fn codex(
+    home_given: &Path,
+    dir: &Path,
+    account_state: Option<&Judged<PathBuf>>,
+) -> Result<Prepared> {
     let h = Harness::Codex;
     // The account, never a private home: a caller inside a launched session
     // reads its own `CODEX_HOME` to name its lane, and a home taken raw here
@@ -389,13 +424,31 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
     if account.as_os_str().is_empty() {
         return Err(refused("home-path", h, home_given, None));
     }
-    let config = account.join("config.toml");
+    // The private home gets a copy of this text, and each worker on the
+    // account reads that home. So a link here is followed by its record, as
+    // for a mount, and the text is read once.
+    let links = match account_state {
+        Some(state) => LinkRecords::of(&state.get()?),
+        None => LinkRecords::default(),
+    };
+    let folder = place_of(account, &links)?.unwrap_or(account.to_path_buf());
+    let config = folder.join("config.toml");
+    let place = links.follow(&config)?.place;
+    let text = match read_no_follow(&place) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|e| e.to_string()),
+        // A link to nothing is no absent config.
+        Err(e) if e.kind() == ErrorKind::NotFound && place == config => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    let text = text.map_err(|cause| refused("config-unreadable", h, &config, Some(&cause)))?;
     let home = home_path(account, dir);
+    place_of(&home, &links)?;
     let private = home.join("config.toml");
     // Both configs a launch here can open: the private home is where the
     // launch-home route points `CODEX_HOME`, so it is where Codex writes the
     // answer somebody gives at the pane.
-    let in_account = codex_trusted(&config, dir, h)?;
+    let section = codex_section(dir);
+    let in_account = toml_value(&text, &section, "trust_level").map(|v| v == "trusted");
     let in_home = codex_trusted(&private, dir, h)?;
     if in_account == Some(false) || in_home == Some(false) {
         return Err(refused("trust-refused", h, dir, None));
@@ -419,21 +472,29 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
         "account-store",
         h,
     )?;
-    // A confined launch binds `rules` read-only in each Codex seat; making it
-    // in the account first lets the loop below link `home/rules` to it.
-    let rules = account.join("rules");
-    match fs::symlink_metadata(&rules) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            private_dir(&rules, "account-store", h)?;
+    // A confined launch holds these in each Codex seat; making them in the
+    // account first lets the loop below link the home's own to them.
+    let held: &[&str] = if cfg!(target_os = "linux") {
+        &["rules", "hooks", "skills"]
+    } else {
+        &["rules"]
+    };
+    for name in held {
+        let entry = account.join(name);
+        match fs::symlink_metadata(&entry) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                private_dir(&entry, "account-store", h)?;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(refused("account-store", h, &entry, Some(&e.to_string()))),
         }
-        Ok(_) => {}
-        Err(e) => return Err(refused("account-store", h, &rules, Some(&e.to_string()))),
     }
     // The account's own files by link, never by copy: a token the harness
     // renews under this lane is renewed in the account's auth.json. The
     // config is written below and `lane-launch` holds this home, so linking
     // it in would nest the tree inside itself.
-    let entries = fs::read_dir(account)
+    // Each text names the account's real place, as its link record does.
+    let entries = fs::read_dir(&folder)
         .map_err(|e| refused("home-link", h, account, Some(&e.to_string())))?;
     for entry in entries {
         let entry = entry.map_err(|e| refused("home-link", h, account, Some(&e.to_string())))?;
@@ -444,11 +505,20 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
         let target = home.join(&name);
         match fs::symlink_metadata(&target) {
             Ok(m) if m.is_dir() => {
-                // Codex can create a plugins directory under the home before
-                // the account has that entry; it stays, data of an unknown
+                // Codex can create these directories under the home before
+                // the account has the entry; one stays, data of an unknown
                 // producer included. Any other real directory refuses: a
                 // link made inside it would add a level at every launch.
-                if name == "plugins" {
+                if name == "plugins" || name == "skills" {
+                    continue;
+                }
+                // A session can leave its own folder where the launch now links
+                // the account's hooks. It moves aside: its contents are unknown.
+                if name == "hooks" && held.contains(&"hooks") {
+                    let aside = format!("{}.left-{}", name.display(), std::process::id());
+                    fs::rename(&target, home.join(aside))
+                        .and_then(|()| symlink(entry.path(), &target))
+                        .map_err(|e| refused("home-link", h, &target, Some(&e.to_string())))?;
                     continue;
                 }
                 return Err(refused("home-entry", h, &target, None));
@@ -468,20 +538,13 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
     // is a duplicate key the harness rejects the whole file for. A leading
     // newline, because the account's config ends inside whatever table it
     // ends in.
-    let section = codex_section(dir);
-    let mut text = match present(&config) {
-        Present::File => without_table(&read(&config, h)?, &section),
-        Present::Absent => String::new(),
-        Present::Unreadable(cause) => {
-            return Err(refused("config-unreadable", h, &config, Some(&cause)));
-        }
-    };
+    let mut text = without_table(&text, &section);
     text.push_str(&format!("\n[{section}]\ntrust_level = \"trusted\"\n"));
     install_config(&private, &text, h)?;
     if codex_trusted(&private, dir, h)? != Some(true) {
         return Err(refused("entry-unreadable", h, &private, None));
     }
-    prune_codex_sidecars(account, &home)?;
+    prune_codex_sidecars(&folder, &home)?;
     Ok(Prepared {
         route: Route::LaunchHome,
         home,
@@ -496,24 +559,25 @@ fn prune_codex_sidecars(account: &Path, home: &Path) -> Result<()> {
     for entry in fs::read_dir(home).map_err(|e| failed(home, e))? {
         let entry = entry.map_err(|e| failed(home, e))?;
         let name = entry.file_name();
-        let Some((store, suffix)) = name.to_str().and_then(|name| name.rsplit_once('-')) else {
-            continue;
-        };
         // Codex checkpoints can remove these companion files while the
-        // main stores remain. The launch's grants refuse dangling links.
+        // main stores remain, and an owner an entry a start holds. The
+        // launch's grants refuse dangling links.
         // Store inventory: openai/codex rust-v0.172.0, state/src/sqlite.rs.
-        if !matches!(suffix, "wal" | "shm" | "journal")
-            || !matches!(
-                store,
-                "logs_2.sqlite"
-                    | "goals_1.sqlite"
-                    | "memories_1.sqlite"
-                    | "memories_v2_1.sqlite"
-                    | "queue_1.sqlite"
-                    | "state_5.sqlite"
-                    | "thread_history_1.sqlite"
-            )
-        {
+        let text = name.to_str().unwrap_or_default();
+        let sidecar = text.rsplit_once('-').is_some_and(|(store, suffix)| {
+            matches!(suffix, "wal" | "shm" | "journal")
+                && matches!(
+                    store,
+                    "logs_2.sqlite"
+                        | "goals_1.sqlite"
+                        | "memories_1.sqlite"
+                        | "memories_v2_1.sqlite"
+                        | "queue_1.sqlite"
+                        | "state_5.sqlite"
+                        | "thread_history_1.sqlite"
+                )
+        });
+        if !sidecar && !crate::confine::codex_held_entry(text) {
             continue;
         }
         let path = entry.path();

@@ -799,6 +799,7 @@ impl Settings {
             copilot_home: self.copilot_home.as_deref(),
             pi_root: self.pi_root.as_deref(),
             setups: LAUNCH_SETUPS,
+            account_state: &self.account_state,
         }
     }
 

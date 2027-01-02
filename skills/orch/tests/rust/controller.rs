@@ -1079,6 +1079,7 @@ fn a_live_transfer_with_a_delivered_brief_and_no_answer_keeps_the_predecessor() 
             copilot_home: None,
             pi_root: None,
             setups: &[],
+            account_state: &engine.account_state,
         },
         opener: |_, _| effects::prepare::OpenerEnv::default(),
         opener_session: |_| Ok(None),
@@ -8094,6 +8095,7 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         gh_token: None,
         copilot_token: None,
         unconfined: None,
+        launcher: None,
         file: root.join("grants.json"),
     };
     let confinement = confine::confinement(Host::Linux, Harness::Claude, &grants).unwrap();

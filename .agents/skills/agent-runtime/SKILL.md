@@ -101,6 +101,12 @@ The wrapper applies each `Grants` member only as the intent spells it:
 - `network`: a `launcher` and an optional `port`. The launcher makes a network of the lane's own and `pasta`, from the package `passt`, joins it to the computer's. `launcher` is the absolute path of a program that passes its arguments to `run_with_shared_sqlite` in `runtime/src/confine.rs`, as `orch-runtime` does. See [Closed network](#closed-network).
 - `Grants` in `runtime/src/confine.rs` names the other members.
 
+The launcher checks each mount:
+
+- A start whose grants name a `launcher` runs under that program. The program opens each mount source without following a link and compares it with what stands in the view before the harness runs. It builds the view up to three times and then refuses with `grant-mount-changed`.
+- `launcher.links` names the folder of the link records. A mount source passes a link at the top of a folder that an earlier start gave a worker to write only as the folder's record has it. A link deeper in that folder that no record holds passes when the whole path ends in the folder or in a folder of `launcher.links.readable`. Any other link there refuses with `grant-link-changed`. So does a recorded link that Codex, Pi or Git runs code or reads instructions from, when it is gone or a file or a folder stands in its place. So does a recorded link at `.env.local`, the checkout's private settings file, when a file stands in its place. `changed=` names every entry of the folder that differs from its record. The command in `fix=` accepts what stands at the top of the folder. It does not accept a deeper link: name the real path instead.
+- The launcher stays as the parent of Bubblewrap until the session ends.
+
 For Codex, the launcher puts the targets of linked settings, instructions, hooks, rules and skills in `seat_mounts` as read-only binds. A private launch home's alias of its account's ordinary skills directory keeps its existing access. A linked state directory uses a writable bind of the directory itself. A state file linked into another Codex account uses a writable file bind. For a SQLite database outside an existing writable directory, the launcher holds a shared database lock until Bubblewrap exits and binds the database, WAL and SHM separately. The shared database must already use WAL mode. Orch refuses a launch with `linked-seat` where a link cannot be granted the required access.
 
 When a launch runs unconfined:
