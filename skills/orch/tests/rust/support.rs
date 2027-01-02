@@ -280,6 +280,9 @@ pub fn agent_runtime() -> &'static Path {
             .args(&args)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .env("CARGO_TARGET_DIR", target)
+            // A test program started by hand has no toolchain named, and
+            // rustup's `rustc` would then take, and can update, the default.
+            .envs(option_env!("RUSTUP_TOOLCHAIN").map(|name| ("RUSTUP_TOOLCHAIN", name)))
             .output()
             .expect("cargo");
         assert!(
