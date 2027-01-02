@@ -405,6 +405,15 @@ pub fn lane_verdict(file: &Path) -> Reading<LaneVerdict> {
 
 /// The lane verdict table, over one row.
 pub fn judge_lane(row: &Row) -> Reading<LaneVerdict> {
+    judge_lane_with(row, true)
+}
+
+/// A Pi turn can end while its helpers still work.
+pub fn judge_lane_turn(row: &Row) -> Reading<LaneVerdict> {
+    judge_lane_with(row, false)
+}
+
+fn judge_lane_with(row: &Row, count_helpers_as_work: bool) -> Reading<LaneVerdict> {
     let event = row.event.as_deref().unwrap_or("");
     if event == "StopFailure" && row.harness.as_deref() == Some("claude") {
         return Reading::Live(
@@ -426,7 +435,7 @@ pub fn judge_lane(row: &Row) -> Reading<LaneVerdict> {
                 cause: "working-agents-unread",
             };
         };
-        if n > 0 {
+        if n > 0 && (count_helpers_as_work || row.harness.as_deref() != Some("pi")) {
             return Reading::Live(LaneVerdict::Working);
         }
     }

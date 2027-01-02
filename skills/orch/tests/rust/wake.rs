@@ -3665,6 +3665,130 @@ fn a_hosted_wake_without_prompt_evidence_is_final_without_a_rows_read() {
 }
 
 #[test]
+fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
+    use orch_runtime::watch::mail;
+
+    // HT-2950 on 2027-01-02: Stop at 07:41, mail at 08:08, due at 08:13.
+    const STOP: u64 = 1_798_875_660;
+    const DUE: u64 = 1_798_877_580;
+    let stop = json!({"at": STOP, "event": "Stop", "harness": "pi", "stop_reason": "stop", "working_agents": 2});
+    for (extra_row, mail_at, now, should_send) in [
+        (None, None, DUE, false),
+        (None, Some("2027-01-02T08:08:00Z"), DUE - 1, false),
+        (
+            Some(json!({"at": DUE - 1, "event": "UserPromptSubmit", "harness": "pi"})),
+            Some("2027-01-02T08:08:00Z"),
+            DUE,
+            false,
+        ),
+        (
+            Some(
+                json!({"at": STOP + 1, "event": "Stop", "harness": "pi", "stop_reason": "error", "message": "429 Usage limit reached for this model", "working_agents": 2}),
+            ),
+            Some("2027-01-02T08:08:00Z"),
+            DUE,
+            false,
+        ),
+        (
+            Some(json!({"at": STOP + 1, "event": "Stop", "harness": "pi", "working_agents": null})),
+            Some("2027-01-02T08:08:00Z"),
+            DUE,
+            false,
+        ),
+        (None, Some("2027-01-02T08:08:00Z"), DUE, true),
+    ] {
+        let fleet = Fleet::new();
+        let mut answers = receipt_answers(&fleet);
+        answers["status --item KEN-1 --harness pi"] = json!({"stdout": "running\n"});
+        let rows = extra_row
+            .as_ref()
+            .map_or_else(|| format!("{stop}\n"), |row| format!("{stop}\n{row}\n"));
+        let mailbox = fleet.cwd.join("tmp/lane-mail/KEN-1");
+        let mut mail_bytes = String::new();
+        if let Some(at) = mail_at {
+            let directive = json!({"kind": "directive", "id": "m-1", "at": at, "from": "overseer:kendex", "text": "Read the worker results."});
+            let envelope = fleet.root.join("directive.jsonl");
+            std::fs::write(&envelope, format!("{directive}\n")).unwrap();
+            let encoded = Command::new("base64")
+                .stdin(std::fs::File::open(envelope).unwrap())
+                .output()
+                .unwrap();
+            assert!(encoded.status.success(), "{}", stderr(&encoded));
+            mail_bytes = String::from_utf8(encoded.stdout).unwrap().lines().collect();
+        }
+        let snapshot = [
+            "to-overseer.jsonl",
+            "to-overseer.jsonl.numbering",
+            "to-lane.jsonl",
+            "to-lane.jsonl.numbering",
+            "to-lane.cursor",
+            "to-lane.cursor.lock",
+        ]
+        .map(|name| {
+            let (status, data) = if name == "to-lane.jsonl" && mail_at.is_some() {
+                (0, mail_bytes.as_str())
+            } else {
+                (2, "")
+            };
+            json!({"item": "KEN-1", "path": mailbox.join(name), "status": status, "data": data})
+        });
+        answers["read-many"] = json!({"stdout": json!(snapshot).to_string()});
+        answers[hosted_rows_key(&fleet)] = json!({"stdout": rows});
+        let (mut lane, _) = viewed_lane(&fleet, answers);
+        lane["harness"] = json!("pi");
+        fleet.set_lanes(vec![lane]);
+
+        let clock = FakeClock::new();
+        clock.pass(secs(now - clock.wall_secs()));
+        let mut baseline = Baseline::default();
+        let mut mail = mail::MailDuty::new(
+            Mailbox::new(lane_mail().to_path_buf()),
+            mail::Config::of(&fleet.settings, &fleet.paths).unwrap(),
+        );
+        let mail_pass = mail
+            .run(&Tick {
+                duty: Duty::Mail,
+                now: clock.now(),
+                wall: now,
+                baseline: &baseline,
+                clock: &clock,
+            })
+            .unwrap();
+        assert_eq!(mail_pass.failed, None, "{mail_pass:?}");
+        for change in mail_pass.changes {
+            baseline.apply(change);
+        }
+        assert_eq!(baseline.get(UNREAD_KIND, "KEN-1"), mail_at.map(|_| "m-1"));
+        let mut body = short_hosted_body(&fleet);
+        let pass = run_once(&mut body, &baseline, &clock).unwrap();
+        if should_send {
+            assert_eq!(
+                sent(&fleet),
+                [inbox_line()],
+                "{}",
+                rendered(&pass).join("\n")
+            );
+            assert!(
+                matches!(
+                    pass.events.as_slice(),
+                    [
+                        watch::Event::IdleUnread { lane },
+                        watch::Event::WakeUnconfirmed { target, resume: None, .. },
+                    ] if lane == "KEN-1" && target == "KEN-1"
+                ),
+                "{pass:?}"
+            );
+        } else {
+            assert!(
+                sent(&fleet).is_empty(),
+                "{extra_row:?} mail={mail_at:?} now={now}"
+            );
+            assert!(pass.events.is_empty(), "{pass:?}");
+        }
+    }
+}
+
+#[test]
 fn a_failed_hosted_cursor_read_still_sends_and_is_final() {
     let fleet = Fleet::new();
     let mut answers = receipt_answers(&fleet);

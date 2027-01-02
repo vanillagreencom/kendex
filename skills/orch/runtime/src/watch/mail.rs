@@ -707,6 +707,12 @@ impl DirectiveRow {
     }
 }
 
+/// The mail duty has reported a directive past the unread limit above the lane's cursor.
+pub(super) fn has_overdue_directive(baseline: &Baseline, item: &str, interval: Duration) -> bool {
+    DirectiveRow::parse(baseline.get(DIRECTIVE, item), interval)
+        .is_some_and(|row| row.unread_at > row.read_at)
+}
+
 /// Whether a box whose row holds `prior` and `seen` reads as a replacement
 /// when it opens with `first` and holds `count` lines: a mailbox opening
 /// with another envelope than

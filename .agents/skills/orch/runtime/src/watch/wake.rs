@@ -2245,6 +2245,13 @@ impl Wake {
                 }
             }
             Route::Send { lane, caps, .. } => {
+                let overdue_mail = target.harness == Harness::Pi
+                    && resume.is_none()
+                    && super::mail::has_overdue_directive(
+                        tick.baseline,
+                        &name,
+                        self.settings.watch.get()?.mail_interval,
+                    );
                 match (
                     super::lanes::judge_with_capabilities(
                         &self.settings,
@@ -2255,6 +2262,7 @@ impl Wake {
                             .as_ref()
                             .and_then(|socket| socket.as_deref().ok()),
                         None,
+                        overdue_mail,
                         |_| Ok(*caps),
                     ),
                     provider_stop,
