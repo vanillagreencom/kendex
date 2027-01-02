@@ -978,23 +978,20 @@ mod tests {
         reason = "this test exercises the host runner's real deadline with a blocked descendant"
     )]
     fn quick_classifier_deadline_stops_descendants_and_removes_scratch() {
-        use std::io::{BufRead, BufReader, Read};
         use std::os::unix::net::UnixListener;
 
         use agent_runtime::clock::{Clock, SystemClock};
 
         let fixture = tempfile::tempdir().unwrap();
-        let socket = fixture.path().join("ready");
-        let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        // The child reports that it has reached the blocked read. A closed
-        // socket after the deadline proves the descendant stopped.
+        let socket = fixture.path().join("held");
+        // Never accepts, so the descendant's read ends only with the process.
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let socket = socket.to_str().unwrap();
+        let mark = fixture.path().file_name().unwrap().to_str().unwrap();
         let child = r#"
-import os, socket, sys
+import socket, sys
 with socket.socket(socket.AF_UNIX) as peer:
-    peer.settimeout(10)
     peer.connect(sys.argv[1])
-    peer.sendall(os.fsencode(sys.argv[2]) + b"\n")
     peer.recv(1)
 "#;
         let answer = run_quick_classifier(
@@ -1002,11 +999,12 @@ with socket.socket(socket.AF_UNIX) as peer:
             fixture.path(),
             &[
                 "-c",
-                r#"scratch=$(mktemp -d "$TMPDIR/proof.XXXXXXXXXX") && python3 -I -c "$1" "$2" "$scratch"
+                r#": > "$TMPDIR/$3" && python3 -I -c "$1" "$2"
 exit $?"#,
                 "quick-classifier-fixture",
                 child,
-                socket.to_str().unwrap(),
+                socket,
+                mark,
             ],
             &std::env::var_os("PATH").unwrap(),
             SystemClock.now() + Duration::from_secs(2),
@@ -1014,22 +1012,30 @@ exit $?"#,
         .unwrap_err();
         assert_eq!(answer.reason, "classifier-deadline");
 
-        let (peer, _) = listener
-            .accept()
-            .expect("descendant reached the blocked read");
-        peer.set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
-        let mut peer = BufReader::new(peer);
-        let mut scratch = String::new();
-        assert!(peer.read_line(&mut scratch).unwrap() > 0);
-        let stopped = matches!(peer.read(&mut [0]), Ok(0));
-        let scratch = Path::new(scratch.trim_end()).parent().unwrap();
-        let removed = matches!(
-            std::fs::metadata(scratch),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        );
-        drop(peer);
-        assert_eq!((stopped, removed), (true, true));
+        // The process table and the temporary folder hold what a missed stop
+        // leaves, however far the classifier came before its deadline.
+        let left = || -> Vec<u32> {
+            agent_runtime::process::command_lines()
+                .unwrap()
+                .into_iter()
+                .filter(|(_, words)| words.iter().any(|word| word == socket))
+                .map(|(pid, _)| pid)
+                .collect()
+        };
+        let hung = SystemClock.now() + Duration::from_secs(10);
+        while !left().is_empty() {
+            assert!(
+                SystemClock.now() < hung,
+                "outlived the deadline: {:?}",
+                left()
+            );
+            SystemClock.sleep(Duration::from_millis(20));
+        }
+        let scratch = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|entry| Some(entry.ok()?.path().join(mark)))
+            .find(|marked| marked.exists());
+        assert_eq!(scratch, None);
     }
 
     fn event(kind: &str, fields: Value) -> TimelineEvent {

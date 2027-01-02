@@ -922,7 +922,9 @@ def gateway():
 
 def answer(family, kind, address):
     with socket.socket(family, kind) as tried:
-        tried.settimeout(1)
+        # A service answers the process outside however late; the limit ends
+        # a closed network's wait for an answer that never comes.
+        tried.settimeout(None if sys.argv[1] == "0" else 1)
         try:
             tried.connect(address)
             tried.send(b"ask")
