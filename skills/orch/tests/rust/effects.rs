@@ -5731,8 +5731,8 @@ fn a_send_reply_reported_failed_that_ran_the_line_reads_the_receipt() {
         reap(pid);
     }
     assert!(
-        !(report["intent"]["outcome"] == "failed" && survivor),
-        "a terminal failure over a receipted live process: {report}"
+        survivor,
+        "no live harness under the receipt {receipt}: {report}"
     );
     assert_eq!(
         report["intent"]["outcome"], "unconfirmed",
