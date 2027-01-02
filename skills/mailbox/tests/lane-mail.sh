@@ -92,19 +92,27 @@ text() { # NAME CONTENT
 echo "=== lane-mail ==="
 
 wait_refuses_notice() {
-  local id state
-  new_lane wait_notice
+  local id state command
+  local -a root_args
+  new_lane 'wait notice'
   lm notice --item KEN-1 --file "$(text n 'Rebased onto main.')"
   assert_eq "$RC" 0 "notice sends successfully"
   id="$(jq -er '.id' < "$LANE/tmp/lane-mail/KEN-1/to-overseer.jsonl")"
   for state in unanswered answered; do
+    root_args=()
+    command='lane-mail inbox --item KEN-1'
     if [ "$state" = answered ]; then
       lm send --item KEN-1 --root "$LANE" --re "$id" --file "$(text a 'Thanks.')"
       assert_eq "$RC" 0 "a reply to the notice is delivered"
+      root_args=(--root '../wait notice')
+      command+=' --root ../wait\ notice'
     fi
-    clock_lm wait --item KEN-1 --id "$id" --timeout 1 --interval 1
+    clock_lm wait --item KEN-1 --id "$id" --timeout 1 --interval 1 ${root_args[@]+"${root_args[@]}"}
     assert_eq "$RC=$ERR=$OUT=$SLEPT" "2=lane-mail: wait-not-ask=$id==0" \
       "wait refuses an $state notice before sleeping or returning a reply"
+    assert_eq "$(sed -n '2,$p' "$TMP_ROOT/err")" \
+      "This item did not send an ask with that ID. lane-mail wait returns only the answer to an ask. End your turn, or run this command to read a later reply:
+$command" "the $state refusal gives a runnable inbox command"
   done
   lm inbox --item KEN-1
   assert_eq "$RC=$(jq -r '[.kind, .re, .text] | join(" ")' <<<"$OUT")" "0=answer $id Thanks." \
