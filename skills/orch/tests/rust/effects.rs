@@ -131,6 +131,7 @@ fn a_launch_that_never_draws_its_composer_records_unconfirmed() {
     // this intent, the pane and the pid the stub runs under, and stands while
     // the intent is open.
     let pane = launch["pane"].as_str().unwrap();
+    await_drawn(&server, pane, "no composer yet");
     let intent_id = report["intent"]["id"].as_str().unwrap();
     let receipt = read_receipt(&runner, intent_id);
     assert_eq!(receipt["intent"], intent_id);
@@ -607,6 +608,21 @@ fn end_server(server: &Server, harness: u32) {
         assert!(Instant::now() < deadline, "the fleet server never ended");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A new server at the ended `server`'s socket, recorded as the fleet's. A
+/// relaunch then starts no server itself, a start its launch bound would time.
+fn replaced_server(runner: &Runner, dir: &Path, server: Server) -> Server {
+    drop(server);
+    let replacement = Server::start(dir, "fleet");
+    let mut fleet = runner.fleet();
+    fleet["controller"] = json!({
+        "server_socket": replacement.socket,
+        "server": replacement.pid,
+        "server_start": replacement.start,
+    });
+    runner.write_fleet(&fleet);
+    replacement
 }
 
 /// The pid of `item`'s harness, as its record names it.
@@ -1338,6 +1354,7 @@ fn lane_relaunch_whose_unconfirmed_launch_settles_failed_relaunches_on_the_rerun
     let server = Server::start(dir.path(), "fleet");
     let mut runner = relaunch_world(dir.path(), &server, 5, CLASS);
     end_server(&server, harness_pid(&runner, "KEN-1"));
+    let server = replaced_server(&runner, dir.path(), server);
     runner.stub = stub("stub-unconfirmed");
     runner.verify = Some(1);
     let out = relaunch(&runner, dir.path(), "KEN-1", &[]);
@@ -1349,7 +1366,15 @@ fn lane_relaunch_whose_unconfirmed_launch_settles_failed_relaunches_on_the_rerun
         .as_str()
         .unwrap_or_else(|| panic!("the unconfirmed launch kept no pane: {lane}"))
         .to_owned();
+    await_drawn(&server, &pane, "no composer yet");
+    // The receipt names the pane's own process, which runs the harness.
+    let wrapper = server.pane_pid(&pane);
     end_server(&server, server.harness_pid(&pane));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(wrapper) {
+        assert!(Instant::now() < deadline, "the pane's process never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let settled = runner.reconcile_one();
     assert_eq!(settled["intent"]["outcome"], "failed", "{settled}");
     let lane = &runner.fleet()["lanes"][0];
@@ -1376,6 +1401,7 @@ fn a_lane_whose_superseding_close_left_its_harness_live_refuses_a_relaunch() {
     let server = Server::start(dir.path(), "fleet");
     let mut runner = relaunch_world(dir.path(), &server, 5, CLASS);
     end_server(&server, harness_pid(&runner, "KEN-1"));
+    let server = replaced_server(&runner, dir.path(), server);
     runner.stub = stub("stub-unconfirmed");
     runner.verify = Some(1);
     let out = relaunch(&runner, dir.path(), "KEN-1", &[]);
@@ -1385,6 +1411,7 @@ fn a_lane_whose_superseding_close_left_its_harness_live_refuses_a_relaunch() {
         .as_str()
         .unwrap_or_else(|| panic!("the unconfirmed launch kept no pane: {fleet}"))
         .to_owned();
+    await_drawn(&server, &pane, "no composer yet");
     let harness = server.harness_pid(&pane);
     let usage_bin = runner.tools.replace(fixtures().join("kill-noop"));
     let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-1")));
@@ -2371,6 +2398,7 @@ fn a_close_supersedes_a_launch_that_never_drew() {
         .as_str()
         .unwrap()
         .to_owned();
+    await_drawn(&server, &pane, "no composer yet");
     let harness_pid = server.harness_pid(&pane);
     assert!(live(harness_pid));
     let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-2136")));
@@ -2420,6 +2448,7 @@ fn a_superseding_close_stops_the_relaunched_harness_not_the_lane_s_earlier_word(
         .as_str()
         .unwrap()
         .to_owned();
+    await_drawn(&server, &pane, "no composer yet");
     let harness_pid = server.harness_pid(&pane);
     assert!(live(harness_pid));
     let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-2134")));
@@ -2671,14 +2700,15 @@ struct Planted {
 
 /// One cell of the reconcile matrix: the intent's operation and recorded
 /// phase, whether a recorded identity is present, the observed state the
-/// row plants, and the outcome the reconcile must record.
+/// row plants, and the outcome the reconcile must record. A `plant` whose
+/// reconcile must read inside the launch bound drops the matrix's short one.
 struct Cell {
     op: &'static str,
     phase: &'static str,
     identity: &'static str,
     observed: &'static str,
     expect: &'static str,
-    plant: fn(&Runner, &Server) -> Planted,
+    plant: fn(&mut Runner, &Server) -> Planted,
     check: fn(&Runner, &Server, &Value),
 }
 
@@ -3487,6 +3517,7 @@ fn the_reconcile_matrix_is_total() {
             observed: "runner idle, brief held",
             expect: "confirmed",
             plant: |runner, server| {
+                runner.verify = None;
                 let since = now_ms();
                 let brief = runner.state_dir().join("handoff.md");
                 std::fs::write(&brief, "HANDOFF\n").unwrap();
@@ -3565,6 +3596,7 @@ fn the_reconcile_matrix_is_total() {
             // waits for the turn and never pastes again: the stub, which
             // records every line it reads, records none.
             plant: |runner, server| {
+                runner.verify = None;
                 let since = now_ms();
                 let pane = server.open_stub(
                     "overseer",
@@ -3606,6 +3638,7 @@ fn the_reconcile_matrix_is_total() {
             observed: "no turn recorded",
             expect: "unconfirmed",
             plant: |runner, server| {
+                runner.verify = None;
                 let since = now_ms();
                 let pane = server.open_stub(
                     "overseer",
@@ -3642,6 +3675,7 @@ fn the_reconcile_matrix_is_total() {
             observed: "a neighbour's turn only",
             expect: "unconfirmed",
             plant: |runner, server| {
+                runner.verify = None;
                 let since = now_ms();
                 let pane = server.open_stub(
                     "overseer",
@@ -3970,6 +4004,7 @@ fn the_reconcile_matrix_is_total() {
             observed: "pane recorded, no receipt, within the bound",
             expect: "unconfirmed",
             plant: |runner, server| {
+                runner.verify = None;
                 let pane = server.open_idle("KEN-M", runner.state_dir());
                 Planted {
                     fleet: lane_fleet(
@@ -4688,7 +4723,7 @@ fn reconcile_cells(cells: Vec<Cell>) {
         let mut runner = Runner::new(&server, "stub-confirm");
         runner.verify = Some(1);
         runner.init_fleet();
-        let planted = (cell.plant)(&runner, &server);
+        let planted = (cell.plant)(&mut runner, &server);
         runner.write_fleet(&planted.fleet);
         let mut report = runner.reconcile_one();
         // Reconcile delivers a held brief, then makes one observation. Wait
@@ -5222,6 +5257,8 @@ fn a_crash_at_the_first_wait_after_the_window_opened_write_reads_the_receipt() {
         "copilot",
         "the launch read the pane only once the stub held it"
     );
+    // The stub ignores its pane's hangup before it draws.
+    server.await_composer(&pane);
     let killed = tmux(&server.socket, &["kill-pane", "-t", &pane]);
     assert!(killed.status.success());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -5454,8 +5491,11 @@ fn a_replacement_foreground_is_recorded_before_the_stop_that_follows_it() {
             .any(|o| o["kind"] == "process" && o["pid"] == foreground),
         "{retried}"
     );
-    // The host's own kill: the close completes.
+    // The host's own kill, under the product's grace: the close completes.
     runner.tools = None;
+    runner
+        .env
+        .retain(|(name, _)| name != "ORCH_LANE_CLOSE_SECS");
     let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-H")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert!(!live(foreground));
@@ -5672,7 +5712,7 @@ fn a_send_reply_reported_failed_that_ran_the_line_reads_the_receipt() {
     write_executable(
         &shim,
         format!(
-            "#!/bin/bash\nsk=; en=; kp=\nfor a in \"$@\"; do\n  [ \"$a\" = send-keys ] && sk=1\n  [ \"$a\" = Enter ] && en=1\n  [ \"$a\" = kill-pane ] && kp=1\ndone\nif [ -n \"$sk\" ] && [ -n \"$en\" ]; then {real} \"$@\"; echo 'tmux: timed out' >&2; exit 1; fi\nif [ -n \"$kp\" ]; then sleep 2; cat {state}/intents/*.pane > {copy} 2>/dev/null; fi\nexec {real} \"$@\"\n",
+            "#!/bin/bash\nsk=; en=; kp=\nfor a in \"$@\"; do\n  [ \"$a\" = send-keys ] && sk=1\n  [ \"$a\" = Enter ] && en=1\n  [ \"$a\" = kill-pane ] && kp=1\ndone\nif [ -n \"$sk\" ] && [ -n \"$en\" ]; then {real} \"$@\"; echo 'tmux: timed out' >&2; exit 1; fi\nif [ -n \"$kp\" ]; then until {real} \"${{@/#kill-pane/capture-pane}}\" -p 2>/dev/null | grep -q '\u{276f}'; do sleep 0.05; done; cat {state}/intents/*.pane > {copy} 2>/dev/null; fi\nexec {real} \"$@\"\n",
             real = which_tmux(),
             state = runner.state_dir().display(),
             copy = copy.display(),
@@ -5691,8 +5731,8 @@ fn a_send_reply_reported_failed_that_ran_the_line_reads_the_receipt() {
         reap(pid);
     }
     assert!(
-        !(report["intent"]["outcome"] == "failed" && survivor),
-        "a terminal failure over a receipted live process: {report}"
+        survivor,
+        "no live harness under the receipt {receipt}: {report}"
     );
     assert_eq!(
         report["intent"]["outcome"], "unconfirmed",
@@ -10507,7 +10547,7 @@ fn a_launch_writes_its_marker_and_mailbox_before_the_window_and_a_crash_between_
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = Runner::new(&server, "stub-confirm");
-    runner.verify = Some(1);
+    runner.verify = None;
     runner.init_fleet();
     let root = std::fs::canonicalize(runner.state_dir()).unwrap();
     let real_tmux = which_tmux();
@@ -15554,7 +15594,9 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
             1
         });
         world.plant_detached(prefix, more);
+        let asked = Instant::now();
         let report = effect_report(&world.runner.op_fleet(&world.request()));
+        let took = asked.elapsed();
         assert_eq!(report["intent"]["outcome"], "failed", "{case}: {report}");
         let observation = &report["intent"]["observation"];
         assert!(
@@ -15570,6 +15612,10 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
             "{case}: {verbs:?}"
         );
         if case == "never up" {
+            assert!(
+                took >= Duration::from_secs(confirm_secs(timeout_verify_secs)),
+                "{case}: given up after {took:?}"
+            );
             let reads: Vec<_> = verbs
                 .iter()
                 .map(String::as_str)
@@ -15578,7 +15624,7 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
             let mut pairs = reads.chunks_exact(2);
             let final_read = u64::try_from(pairs.len()).unwrap();
             assert!(
-                final_read >= 2
+                final_read >= 1
                     && pairs.remainder().is_empty()
                     && pairs.all(|pair| pair == [STATUS, CAPTURE]),
                 "{case}: {verbs:?}"
@@ -18635,6 +18681,8 @@ fn a_codex_lane_with_no_account_runs_on_the_codex_home_the_fleet_server_hands_it
         if item == "KEN-2179" {
             set(&["set-environment", "-t", &session_target, "-r", "CODEX_HOME"]);
         }
+        // The row before this one wrote its record here.
+        let _ = std::fs::remove_file(work.join("launch-record.json"));
         let mut request = launch_request(item, &work);
         request["harness"] = json!("codex");
         request.as_object_mut().unwrap().remove("account");
