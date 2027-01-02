@@ -114,6 +114,10 @@ class Need(NamedTuple):
     immediate: bool
     reason: str
 
+class InstallReadError(NamedTuple):
+    reason: str
+    path: str | None = None
+
 @dataclass
 class PendingStart:
     repo: dict
@@ -451,16 +455,17 @@ def scope_locks(base, ref):
     if tree["truncated"] is not False or not isinstance(tree["tree"], list):
         raise ApiError("tree-incomplete")
     locks = {}
-    projects = set()
+    root_manifest = False
     for entry in tree["tree"]:
         path = entry["path"]
-        directory, _, name = path.rpartition("/")
-        if name == catalog_manifest and entry["type"] == "blob":
-            projects.add(f"{directory}/.kendex-lock.json" if directory else ".kendex-lock.json")
-        elif name == ".kendex-lock.json":
+        if path == catalog_manifest and entry["type"] == "blob":
+            root_manifest = True
+        elif path.rsplit("/", 1)[-1] == ".kendex-lock.json":
             locks[path] = entry["type"] == "blob" and entry["mode"] in ("100644", "100755")
-    for path in projects - locks.keys():
-        locks[path] = False
+    # A root project may refresh without publishing its lock. Nested manifests
+    # may be templates or components and establish a scope only with a lock.
+    if root_manifest:
+        locks.setdefault(".kendex-lock.json", False)
     if not locks:
         raise ApiError("scope-missing")
     return locks
@@ -474,16 +479,16 @@ def read_installs(name, default_branch):
             raise ApiError("head-unreadable")
         locks = scope_locks(base, ref)
     except unreadable + (AttributeError,) as error:
-        yield f"lock-{failure_code(error)}"
+        yield InstallReadError(f"lock-{failure_code(error)}")
         return
     for path, readable in locks.items():
         if not readable:
-            yield "lock-scope-unreadable"
+            yield InstallReadError("lock-scope-unreadable", path)
             continue
         try:
             yield from lock_entries(base, path, ref)
         except unreadable + (AttributeError,) as error:
-            yield f"lock-{failure_code(error)}"
+            yield InstallReadError(f"lock-{failure_code(error)}", path)
 
 @cache
 def consumer_installs(name, default_branch):
@@ -620,10 +625,10 @@ def target_need(repo, push):
     later = []
     installs, _ = consumer_installs(repo["full_name"], repo["default_branch"])
     for install in installs:
-        if isinstance(install, str):
+        if isinstance(install, InstallReadError):
             if push.immediate:
-                return Need(True, install)
-            recovery = recovery or Need(False, install)
+                return Need(True, install.reason)
+            recovery = recovery or Need(False, install.reason)
             continue
         key, provenance, revision, pinned = install
         if pinned:
@@ -889,22 +894,23 @@ def report_old_packages(repos, ref, incomplete, summary=None):
         name = repo["full_name"]
         _, audit_records = consumer_installs(name, repo["default_branch"])
         records = list(audit_records)
-        unread = any(isinstance(row, str) and row != "lock-scope-missing" for row in records)
-        installed = [(row[0][:2], row[2]) for row in records if not isinstance(row, str)
+        missing = records == [InstallReadError("lock-scope-missing")]
+        unread = [row for row in records if isinstance(row, InstallReadError) and row.reason != "lock-scope-missing"]
+        installed = [(row[0][:2], row[2]) for row in records if not isinstance(row, InstallReadError)
                      and github_catalog(row[1]) == source.removeprefix("repos/").casefold()]
         old = [(key, revision) for key, revision in installed if key not in current]
         if summary is None:
             names = sorted({"/".join(key) for key, _ in old})
-            if unread:
-                names.append("unread install record")
+            for error in unread:
+                names.append("unread install record" + (f" ({error.path!r})" if error.path else ""))
             print(f"{name}: {', '.join(names) or ('no old packages' if installed else 'no official packages')}")
             continue
         proven = {key for key, rev in old if isinstance(rev, str) and key in published_packages(rev, ref)}
         for key in proven:
             groups.setdefault(key, []).append(repo)
-        counts["unread"] += unread or any(key not in proven for key, _ in old)
-        counts["missing"] += records == ["lock-scope-missing"]
-        counts["empty"] += not unread and not installed and records != ["lock-scope-missing"]
+        counts["unread"] += bool(unread) or any(key not in proven for key, _ in old)
+        counts["missing"] += missing
+        counts["empty"] += not unread and not installed and not missing
     status = "incomplete" if incomplete else "complete"
     if summary is None:
         print(f"Visible repository inventory {status}.")
