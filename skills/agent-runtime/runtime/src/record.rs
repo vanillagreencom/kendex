@@ -214,6 +214,12 @@ pub fn lock(path: &Path) -> Result<Guard> {
     let lock_file = lock_path(path);
     let parent = lock_file.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| Error::io("open-lock", parent, e))?;
+    lock_at(lock_file)
+}
+
+/// [`lock`] on the file `lock_file` itself, for a caller that resolved the
+/// owner's link at a lock file by its folder's link record.
+pub(crate) fn lock_at(lock_file: PathBuf) -> Result<Guard> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

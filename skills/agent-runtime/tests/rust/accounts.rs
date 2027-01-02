@@ -6228,37 +6228,65 @@ fn a_codex_renewal_is_the_cli_s_own_run_and_its_auth_json_read_back_is_the_verdi
     assert_eq!(codex_log(&world), Vec::<String>::new());
 }
 
-/// A worker writes its Codex account folder, and the renewal runs Codex
-/// outside the wall. Codex finds the sign-in alone in its home, so what a
-/// worker left in the account folder runs nothing and leads to no file.
-#[test]
-fn a_codex_renewal_follows_nothing_a_worker_left_in_the_account_folder() {
-    use agent_runtime::confine::LinkRecords;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
-    enum Left {
-        Entries,
-        OwnerLink,
-        ChangedLink,
-        LinkedLock,
+/// A world whose Codex accounts `aliases`, `acodex` first, each hold an
+/// expired sign-in, and the text the fake CLI renews one into.
+fn expired_codex_world(aliases: &[&str]) -> (World, String) {
+    let mut world = World::new(&[]);
+    world.write_fleet(Vec::new(), None);
+    let rows = aliases.iter().map(|alias| {
+        let mut row = measured(alias, 30, 0);
+        row["harness"] = json!("codex");
+        row["login_owner_id"] = json!("fixture-login");
+        row
+    });
+    world.plant_listing(&rows.collect::<Vec<_>>());
+    write_codex_login(&world, &jwt(now() - 60), Some("refresh-codex"));
+    for alias in &aliases[1..] {
+        let first = credential_file(&world, "codex", "acodex");
+        std::fs::copy(first, credential_file(&world, "codex", alias)).unwrap();
     }
     let renewed_auth = json!({"tokens": {
         "access_token": jwt(now() + 36_000), "refresh_token": "rotated-refresh",
         "account_id": "acct-acodex", "login_owner_id": "fixture-login"}})
     .to_string();
+    plant_fixture(&world, "codex.renewed.json", &renewed_auth);
+    (world, renewed_auth)
+}
+
+/// Record the links of the account folder of `alias`, as a start does before
+/// its worker writes there.
+fn record_links_of(world: &World, alias: &str) {
+    let place = PathBuf::from(world.dir(alias)).canonicalize().unwrap();
+    agent_runtime::confine::LinkRecords::of(world.path())
+        .record(&place)
+        .unwrap();
+}
+
+/// A worker writes its Codex account folder, and the renewal runs Codex
+/// outside the wall. Codex finds the sign-in alone in its home, so what a
+/// worker left in the account folder runs nothing and leads to no file. The
+/// owner's own links, which the folder's record holds, go on working.
+#[test]
+fn a_codex_renewal_follows_nothing_a_worker_left_in_the_account_folder() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    enum Left {
+        Entries,
+        OwnerLink,
+        ChangedLink,
+        OwnerLock(&'static str),
+        ChangedLock(&'static str),
+    }
+    let (renewal, commit) = (".lanes-refresh.lock", "auth.json.lock");
     for (left, refused) in [
         (Left::Entries, None),
         (Left::OwnerLink, None),
         (Left::ChangedLink, Some("auth.json")),
-        (Left::LinkedLock, Some("auth.json.lock")),
+        (Left::OwnerLock(renewal), None),
+        (Left::OwnerLock(commit), None),
+        (Left::ChangedLock(renewal), Some(renewal)),
+        (Left::ChangedLock(commit), Some(commit)),
     ] {
-        let mut world = World::new(&[]);
-        world.write_fleet(Vec::new(), None);
-        let mut row = measured("acodex", 30, 0);
-        row["harness"] = json!("codex");
-        row["login_owner_id"] = json!("fixture-login");
-        world.plant_listing(&[row]);
-        write_codex_login(&world, &jwt(now() - 60), Some("refresh-codex"));
-        plant_fixture(&world, "codex.renewed.json", &renewed_auth);
+        let (world, renewed_auth) = expired_codex_world(&["acodex"]);
         // What Codex does with its home, before the renewal itself.
         let codex = world.path().join("bin/codex");
         let script = format!(
@@ -6276,10 +6304,7 @@ fn a_codex_renewal_follows_nothing_a_worker_left_in_the_account_folder() {
         std::fs::write(&person, "person\n").unwrap();
         let moved = world.path().join("owner-auth.json");
         let absent = world.path().join("absent");
-        let record = || {
-            let place = account.canonicalize().unwrap();
-            LinkRecords::of(world.path()).record(&place).unwrap();
-        };
+        let record = || record_links_of(&world, "acodex");
         match left {
             Left::Entries => {
                 std::fs::write(account.join(".env"), "PATH=/planted\n").unwrap();
@@ -6295,7 +6320,16 @@ fn a_codex_renewal_follows_nothing_a_worker_left_in_the_account_folder() {
                 std::fs::rename(&auth, &moved).unwrap();
                 symlink(&moved, &auth).unwrap();
             }
-            Left::LinkedLock => symlink(&absent, account.join("auth.json.lock")).unwrap(),
+            Left::OwnerLock(name) => {
+                let lock = world.path().join("owner.lock");
+                std::fs::write(&lock, "").unwrap();
+                symlink(&lock, account.join(name)).unwrap();
+                record();
+            }
+            Left::ChangedLock(name) => {
+                record();
+                symlink(&absent, account.join(name)).unwrap();
+            }
         }
         let row = listed_row(&world, "acodex");
         if let Some(name) = refused {
@@ -6314,6 +6348,42 @@ fn a_codex_renewal_follows_nothing_a_worker_left_in_the_account_folder() {
         assert_eq!(std::fs::read_to_string(&person).unwrap(), "person\n");
         assert!(!absent.exists());
     }
+}
+
+/// An owner who shares one Codex folder links each entry of it but the
+/// sign-in into the accounts, and so the lock files that a renewal and Codex
+/// make there. Each account renews its own sign-in.
+#[test]
+fn accounts_that_share_one_codex_folder_each_renew_through_its_linked_lock_files() {
+    let aliases = ["acodex", "bcodex"];
+    let (world, renewed_auth) = expired_codex_world(&aliases);
+    plant_codex_stub(&world);
+    let shared = world.path().join("shared-codex");
+    std::fs::create_dir(&shared).unwrap();
+    let wire = |name: &str| {
+        std::fs::write(shared.join(name), "").unwrap();
+        for alias in aliases {
+            let at = PathBuf::from(world.dir(alias)).join(name);
+            std::os::unix::fs::symlink(shared.join(name), at).unwrap();
+        }
+    };
+    wire("config.toml");
+    for alias in aliases {
+        record_links_of(&world, alias);
+    }
+    // The lock files appear after the first start of each account.
+    let locks = [".lanes-refresh.lock", "auth.json.lock"];
+    locks.into_iter().for_each(wire);
+    let roster = world.roster();
+    for alias in aliases {
+        let auth = credential_file(&world, "codex", alias);
+        let text = std::fs::read_to_string(&auth).unwrap();
+        assert_eq!(text, renewed_auth, "{alias}: {roster}");
+        for lock in locks {
+            assert!(auth.with_file_name(lock).is_symlink(), "{alias}: {lock}");
+        }
+    }
+    assert_eq!(codex_log(&world).len(), aliases.len());
 }
 
 #[test]

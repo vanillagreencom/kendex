@@ -590,7 +590,9 @@ pub fn step(first: Option<&OsStr>) -> bool {
 /// other. `grant` is the Claude renewal, [`claude`] outside a test, sent
 /// only once no fenced assignment on the account is left running.
 /// The lock is held through the grant and the file's write, so each fenced
-/// launch admitted after it stages the renewed token.
+/// launch admitted after it stages the renewed token. An owner who shares
+/// one account folder links its lock files into the others, so the lock is
+/// taken where a link that the folder's record accepts leads.
 #[allow(
     clippy::disallowed_methods,
     reason = "the credentials lock every renewer of an account takes, through agent-runtime's record lock and, where flock(1) is absent, its mkdir mutex; the one wait is the lock's"
@@ -603,10 +605,13 @@ fn renew_here(
 ) -> Result<Live, Refused> {
     let lock = Path::new(&step.dir).join(".lanes-refresh");
     let lock_file = record::lock_path(&lock);
-    let mut guard = record::lock(&lock).map_err(|_| {
+    let place = step.links.resolve(&lock_file);
+    let opened = place.and_then(|at| record::lock_at(at.place));
+    let mut guard = opened.map_err(|e| {
+        let lock_file = lock_file.display();
         Refused::own(
             "error",
-            format!("the lock file {} could not be opened", lock_file.display()),
+            format!("the lock file {lock_file} could not be opened: {e}"),
         )
     })?;
     let deadline = record::Wait {
@@ -981,9 +986,10 @@ impl Drop for CodexHome {
 /// A worker writes the account folder, and Codex runs programs and replaces
 /// files by what its home holds. So the home of this run is a fresh folder
 /// beside the link records, where no worker writes, with one link to the
-/// sign-in. Codex follows that link, takes its lock beside the file and
-/// renames the new sign-in over it (rust-v0.180.0,
-/// `login/src/auth/storage.rs`, `storage_commit.rs`).
+/// sign-in. Codex follows that link, takes its lock beside the file, through
+/// a link there too, and renames the new sign-in over it (rust-v0.180.0,
+/// `login/src/auth/storage.rs`, `storage_commit.rs`). So the account
+/// folder's record judges both links first.
 #[allow(
     clippy::disallowed_methods,
     reason = "the one run of the Codex CLI's own renewal, `codex app-server` in a home of its own through the one runner under its tag, the requests on its stdin held open for the answer; the CLI writes auth.json and this reads it back"
@@ -998,11 +1004,8 @@ fn codex(dir: &str, links: &LinkRecords, now: u64) -> Result<Live, Refused> {
     };
     let auth = links.resolve(Path::new(&path));
     let auth = auth.map_err(|e| unstarted(e.to_string()))?.place;
-    let lock = auth.with_extension("json.lock");
-    if lock.is_symlink() {
-        let lock = lock.display();
-        return Err(unstarted(format!("{lock} is a link; remove it")));
-    }
+    let lock = links.resolve(&auth.with_extension("json.lock"));
+    lock.map_err(|e| unstarted(e.to_string()))?;
     let refresh = read_json(&path)
         .pointer("/tokens/refresh_token")
         .and_then(Value::as_str)
