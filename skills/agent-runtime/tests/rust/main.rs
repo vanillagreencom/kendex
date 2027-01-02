@@ -6347,6 +6347,8 @@ exec sleep 600"#,
 #[test]
 fn a_process_is_the_recorded_groups_where_it_or_an_ancestor_is_a_member() {
     use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("lane-host-pid");
     let lane = Command::new("sh")
@@ -6384,14 +6386,24 @@ wait"#,
         serde_json::json!({"pid": leader, "start": identity["start"]}).to_string(),
     )
     .unwrap();
-    let stat = std::fs::read_to_string(format!("/proc/{own}/stat")).unwrap();
-    let pgrp: u32 = stat[stat.rfind(')').unwrap() + 1..]
-        .split_whitespace()
-        .nth(2)
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(pgrp, own, "the child leads a group of its own");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{own}/stat")).unwrap();
+        let pgrp: u32 = stat[stat.rfind(')').unwrap() + 1..]
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap();
+        if pgrp == own {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child {own} did not leave process group {pgrp} to lead its own"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for (case, pid, want) in [
         ("a member", member, true),
         ("a child in a group of its own under a member", own, true),

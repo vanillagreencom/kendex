@@ -94,7 +94,8 @@ on stdout in place of the final read state.
   wait --item ITEM --id MSGID [--timeout S] [--interval S]
               wait for a reply and print its text. In a worker mailbox, MSGID
               must identify an ask this item sent; otherwise exit 2 with
-              wait-not-ask=MSGID. Read replies to notices with lane-mail inbox.
+              wait-not-ask=MSGID. Wait never returns a reply to a notice.
+              Read replies to notices with lane-mail inbox.
               Exit 124 at --timeout. The whole file is
               searched, so a restarted lane still finds an answer that arrived
               while it was gone. Before advancing the read cursor, hand
@@ -910,7 +911,7 @@ terminal='"${LM_READER_TERMINAL:-none}" ;;
     mail-read-failed) text='The hosted mailbox could not be read, so the read is refused rather than reported as empty.' ;;
     host-busy) text='orch-runtime host refused the call at the per-home bound on provider calls, so the mailbox was neither read nor written and the host was not judged. Run the verb again; the line below is the one the runtime printed.' ;;
     timeout) text='No answer to this ask arrived before --timeout.' ;;
-    wait-not-ask) text='This item did not send an ask with that ID. End your turn, or run lane-mail inbox to read a later reply.' ;;
+    wait-not-ask) text='This item did not send an ask with that ID. Wait never returns a reply to a notice. End your turn, or run lane-mail inbox to read a later reply.' ;;
     mail) text='Overseer mail landed in this lane mailbox. Run the command below and act on every envelope it prints, answers and directives alike, as its text directs.' ;;
     mailbox-missing) text='The mailbox directory is not there, so no watch of it can wake the lane and no compact --set-aside can repair it. Run the command from the lane worktree, or with --root naming it, for the item its launch created; a hosted lane'"'"'s mailbox is on its host.' ;;
     minutes-invalid) text='The option, or ORCH_ASK_WAIT_MINUTES, takes a non-negative integer number of minutes.' ;;
