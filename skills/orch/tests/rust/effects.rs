@@ -29968,7 +29968,7 @@ mod seat_folder {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let skill = home.join(".cache/kendex/sources/catalog/extra");
         std::fs::create_dir_all(&skill).unwrap();
-        std::fs::write(skill.join("SKILL.md"), "text\n").unwrap();
+        std::fs::write(skill.join("note"), "text\n").unwrap();
         symlink(&skill, main.join(".agents/skills/extra")).unwrap();
         let wt = world.linked_worktree("lane");
         world.launch(&launch_request("KEN-2202", &wt));
